@@ -179,7 +179,7 @@ function buildScenarioNote(hooks, nodes, currentNode, hasRealHtmlAttachment, use
 
 const hooks = loadContentHooks();
 const backgroundHooks = loadBackgroundHooks();
-assert.strictEqual(hooks.VERSION, "1.5.54");
+assert.strictEqual(hooks.VERSION, "1.5.72");
 
 const responseShareUrl = ["https://chatgpt.com", "s", "synthetic-response-note"].join("/");
 const responseSupplement = hooks.supplementalShareMetadata({ shareUrl: responseShareUrl, shareScope: "response" });
@@ -300,6 +300,25 @@ assert.strictEqual(
   null,
   "an old exact-name Markdown download must never be selected"
 );
+
+const diagramWatch = {
+  ...markdownWatch, kind: "html", diagramStrict: true, expectedNames: ["diagram.html"]
+};
+const diagramDownload = { ...currentMarkdownDownload, filename: "/synthetic/diagram (1).html" };
+assert.strictEqual(backgroundHooks.chooseMatchingDownload([diagramDownload], diagramWatch)?.id, 51);
+for (const items of [
+  [{ ...diagramDownload, filename: "/synthetic/elsewhere.html" }],
+  [{ ...diagramDownload, startTime: "2026-08-25T04:59:59.990Z" }],
+  [{ ...diagramDownload, startTime: "" }],
+  [diagramDownload, { ...diagramDownload, id: 52 }],
+  [diagramDownload, { ...diagramDownload, id: 53, state: "in_progress" }]
+]) {
+  assert.strictEqual(backgroundHooks.chooseMatchingDownload(items, diagramWatch), null,
+    "Diagram Design accepts only one fresh, matching Chrome download");
+}
+assert.strictEqual(backgroundHooks.chooseMatchingDownload([
+  { ...diagramDownload, filename: "/synthetic/other.html" }
+], { ...diagramWatch, diagramStrict: false })?.id, 51, "ordinary HTML watch is unchanged");
 
 const completeArtifactHtml = "<!doctype html>\n<html lang=\"ko\"><head><title>학습자료</title></head><body>내용</body></html>";
 assert.strictEqual(

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: public architecture overview for version v1.5.54. Validation and release delivery are recorded separately in [the release checklist](../RELEASE_CHECKLIST_v1.5.54.md).
+Status: public architecture overview for version v1.5.72. Validation and release delivery are recorded separately in [the release checklist](../RELEASE_CHECKLIST_v1.5.72.md).
 
 ## System context
 
@@ -177,3 +177,9 @@ Current public boundaries include a 16 MiB Native message ceiling, at most 100 H
 - Missing or ambiguous message, artifact, Share, or URL candidates fail closed instead of selecting a fallback by similarity.
 
 Non-project HTML learning, generated detailed Markdown and approved partial notes also require the ordinary supplemental consent and strict link before their existing URI/Native dispatch. Project equivalents omit Share while retaining artifact and partial-consent checks. The explicit HTML previous-Q&A option preserves that previous pair and headings; for non-project notes, Share still targets the clicked current response. Conversation fallback is missing-only and separately consented, never an ambiguity fallback.
+
+## Diagram Design
+
+The service worker loads `branch-visualize.js` and binds a single send authorization to the selected source and a new tab through the extension launcher. The content script checks the marker, original answer, empty editor and exact fixed request. A temporary destination may transition to a canonical URL. No automatic resend is allowed.
+
+With explicit consent, ordinary conversations use only a selected-response link. Projects skip sharing. The local helper must support paired writes. After submission, equivalent re-rendered turns must retain their unique identities, content and links. A single matching HTML download and the original Q&A go to the helper. A confirmed save of an existing result uses no send authorization or new Share action. See [privacy](privacy.md).

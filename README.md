@@ -1,6 +1,6 @@
 # GPT to Obsidian Saver
 
-Version 1.5.54 fixes HTML saving that could stop with `selected assistant changed` while the artifact viewer returned from Code to Preview. The user reports the original save succeeds. Ordinary supplemental Share and project no-Share behavior are preserved.
+Version 1.5.72 adds **Diagram Design** for a linked HTML file and Q&A note. Save now finds nested response controls and retries temporary link failures up to twice. Update both the extension and Native helper to use Diagram Design.
 
 [English](README.md) | [한국어](README.ko.md)
 
@@ -13,6 +13,17 @@ GPT to Obsidian Saver is a Chrome extension that saves ChatGPT answers to Obsidi
 This 15-second public-safe capture uses a temporary ChatGPT conversation and a test Obsidian vault. It shows a real HTML artifact, the Save to Obsidian action, the generated Markdown note, and the saved HTML learning material.
 
 Selected public-safe screenshots are also available in [assets/screenshots](assets/screenshots). The options-page screenshot remains pending because it must be captured without exposing a local extension ID or vault path.
+
+## Diagram Design
+
+Use the saved source conversation. The extension keeps your existing draft and stops if the target changes. The request can count toward ChatGPT usage. An uncertain submission is never retried.
+
+Click **Diagram Design** on an answer to open a branch and request one offline HTML file. ChatGPT is asked to use an installed skill or read the [pinned upstream guide](https://github.com/cathrynlavery/diagram-design/blob/65ed6104138fe07f21a5dd044241b81fa58d91a3/skills/diagram-design/SKILL.md) with the [current official guide](https://github.com/cathrynlavery/diagram-design/blob/main/skills/diagram-design/SKILL.md) as a fallback, preserve the original headings, links and figures, and report unavailable access. The extension does not launch desktop Codex or verify the model's access. Use the matching v1.5.72 Native helper and configure your Vault first.
+
+- For ordinary chats, confirm creation or reuse of a link to just the selected response. Anyone with that link may be able to read it. The extension stops if the individual Share action is unavailable. Project chats skip sharing and clipboard access.
+- Keep the original and new branch open. If prompted by Chrome, keep the proposed HTML filename. The extension saves the diagram with a new **Diagram Design** note containing the original question and answer. Both include the approved response link outside projects, independent of the previous-Q&A option.
+- If generation finished but the local save stopped, check the Vault first. In a supported ordinary branch, click **Save Diagram Design** under the completed file and confirm. This uses the original response link and downloads the existing file without another Share or ChatGPT request. Reloading the tab alone never repeats a save.
+- Wait for **Diagram Design complete** after the submission notice. No separate Save click is needed. After a failure, check the branch, Share settings, downloads and Vault before trying again.
 
 ## Supplemental Share consent
 
@@ -43,7 +54,7 @@ Version 1.5.53 adds project-conversation saving without Share. Non-project suppl
 
 | Platform | Status |
 | --- | --- |
-| Chrome on macOS | Supported for URI mode and native-helper mode, with historical live validation. For 1.5.53, the original project save has a user-reported success; fresh agent-inspected Native/Vault and isolated package-load checks were not run. |
+| Chrome on macOS | URI and Native modes supported. See [release checks](RELEASE_CHECKLIST_v1.5.72.md) for coverage. |
 | Chrome on Windows | URI mode should work when Obsidian URI handling works. Native-helper support is Experimental and has not been validated on a real Windows machine for this release. |
 | Linux | Obsidian URI mode may work depending on local URI handling. Native-helper mode is unsupported. |
 
@@ -51,13 +62,13 @@ Version 1.5.53 adds project-conversation saving without Share. Non-project suppl
 
 The project is currently distributed through GitHub Releases only. It is installed as an unpacked Chrome extension.
 
-The installation instructions below target v1.5.54. Verify the published release version and checksums before installation.
+The installation instructions below target v1.5.72. Verify the published release version and checksums before installation.
 
 This project is not available through the Chrome Web Store. Do not expect Chrome Web Store installation, listing, review, or automatic update behavior.
 
 ## Install from GitHub Releases
 
-1. Download `gpt-to-obsidian-saver-v1.5.54-unpacked-extension.zip` from the GitHub Release.
+1. Download `gpt-to-obsidian-saver-v1.5.72-unpacked-extension.zip` from the GitHub Release.
 2. Verify the SHA-256 checksum from `SHA256SUMS.txt`.
 3. Unzip the file.
 4. Open `chrome://extensions`.
@@ -103,7 +114,7 @@ The native host allowed origin must match the actual extension ID shown by Chrom
 ### macOS Native Helper
 
 1. Copy the extension ID from `chrome://extensions`.
-2. Download and unzip `gpt-to-obsidian-saver-v1.5.54-native-host-macos.zip`.
+2. Download and unzip `gpt-to-obsidian-saver-v1.5.72-native-host-macos.zip`.
 3. Run:
 
 ```sh

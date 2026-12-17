@@ -1,5 +1,7 @@
 // background.js (service worker)
-const VERSION = "1.5.54";
+const VERSION = "1.5.72";
+if (typeof importScripts === "function") importScripts("branch-visualize.js");
+const diagramBranchMessage = globalThis.GPT2OBSDiagramBranch?.createBackground(chrome, VERSION);
 const RUNTIME_PING_TYPE = "gpt2obs-runtime-ping";
 const NATIVE_PREFLIGHT_TYPE = "gpt2obs-native-preflight";
 const NATIVE_OBSIDIAN_HOST = "com.gpt_obsidian_saver.open_direct";
@@ -93,6 +95,8 @@ function matchesExpectedDownloadName(filename, expectedNames) {
 
 function downloadStartedInWatchWindow(item, watch) {
   const started = Date.parse(item?.startTime || "");
+  if (watch.diagramStrict) return Number.isFinite(started) &&
+    started >= watch.startedAt && started <= watch.startedAt + watch.timeoutMs;
   if (!Number.isFinite(started)) return watch.kind !== "markdown";
   return started >= watch.startedAt - DOWNLOAD_START_GRACE_MS &&
     started <= watch.startedAt + watch.timeoutMs + DOWNLOAD_START_GRACE_MS;
@@ -150,6 +154,11 @@ function chooseMatchingDownload(items, watch) {
   if (!allowedItems.length) return null;
 
   const expectedMatches = allowedItems.filter(item => matchesExpectedDownloadName(item.filename, watch.expectedNames));
+  if (watch.diagramStrict) {
+    const matching = items.filter(item => item?.filename && downloadStartedInWatchWindow(item, watch) &&
+      matchesExpectedDownloadName(item.filename, watch.expectedNames));
+    return matching.length === 1 && expectedMatches.length === 1 ? expectedMatches[0] : null;
+  }
   if (expectedMatches.length) return latestDownload(expectedMatches);
   // Markdown is note body content, so never accept a merely recent arbitrary
   // .md download. It must match the file card selected for this Save action.
@@ -169,6 +178,7 @@ function checkDownloadWatch(watch) {
       if (Array.isArray(found) && found[0]) items.push(found[0]);
       pending -= 1;
       if (pending === 0) {
+        if (watch.diagramStrict && ids.length !== watch.ids.size) return checkDownloadWatch(watch);
         const match = chooseMatchingDownload(items, watch);
         if (match) {
           finishDownloadWatch(watch, {
@@ -204,6 +214,13 @@ function beginDownloadWatch(message, kind = "html") {
   }
 
   const expectedNames = sanitizeExpectedDownloadNames(message.expectedNames, kind);
+  const diagramStrict = kind === "html" && message.diagramStrict === true;
+  if (diagramStrict && expectedNames.length !== 1) return { ok: false, error: "diagram-download-filename" };
+  if (kind === "html" && Array.from(activeDownloadWatches.values()).some(other =>
+      !other.done && other.kind === kind && (diagramStrict || other.diagramStrict) &&
+      (!expectedNames.length || !other.expectedNames.length || expectedNames.some(name => other.expectedNames.includes(name))))) {
+    return { ok: false, error: "diagram-download-conflict" };
+  }
   if (kind === "markdown" && expectedNames.length === 0) {
     return { ok: false, error: "markdown download watch requires an exact expected filename" };
   }
@@ -213,7 +230,8 @@ function beginDownloadWatch(message, kind = "html") {
   const watch = {
     id,
     kind,
-    startedAt: Number(message.startedAt) || Date.now(),
+    diagramStrict,
+    startedAt: diagramStrict ? Date.now() : Number(message.startedAt) || Date.now(),
     expectedNames,
     timeoutMs,
     ids: new Set(),
@@ -249,7 +267,7 @@ function beginDownloadWatch(message, kind = "html") {
   // A synthetic file-card click can race service-worker startup. Search only
   // the bounded current-action window so that the just-created download is
   // still found without ever selecting an old Downloads file.
-  seedDownloadWatchFromRecentItems(watch);
+  if (!diagramStrict) seedDownloadWatchFromRecentItems(watch);
 
   return {
     ok: true,
@@ -305,6 +323,11 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (typeof msg?.type === "string" && msg.type.startsWith("gpt2obs-branch-")) {
+    if (!diagramBranchMessage) { sendResponse({ ok: false, stage: "runtime" }); return false; }
+    diagramBranchMessage(msg, sender).then(sendResponse, () => sendResponse({ ok: false, stage: "background" }));
+    return true;
+  }
   if (msg && msg.type === "gpt2obs-request-clipboard-read-permission") {
     try {
       chrome.permissions.request({ permissions: ["clipboardRead"] }, granted => {
@@ -327,13 +350,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg && msg.type === NATIVE_PREFLIGHT_TYPE) {
-    chrome.runtime.sendNativeMessage(NATIVE_OBSIDIAN_HOST, { action: "ping" }, (response) => {
+    const ping = { action: "ping" };
+    if (msg.diagram) {
+      const { vaultPath, htmlSaveDir, filePath } = msg.diagram;
+      ping.diagram = { vaultPath, htmlSaveDir, filePath };
+    }
+    chrome.runtime.sendNativeMessage(NATIVE_OBSIDIAN_HOST, ping, (response) => {
       const err = chrome.runtime.lastError;
       if (err || !response || !response.ok || response.pong !== true) {
         sendResponse({ ok: false, error: err?.message || response?.error || "native-preflight-failed" });
         return;
       }
-      sendResponse({ ok: true, pong: true, native: true });
+      sendResponse({ ok: true, pong: true, native: true, ...(ping.diagram ? { diagramNote: response.diagramNote } : {}) });
     });
     return true;
   }
@@ -413,6 +441,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     chrome.runtime.sendNativeMessage(NATIVE_OBSIDIAN_HOST, {
       action: "save-note",
+      ...(payload.diagramNote ? { diagramNote: payload.diagramNote } : {}),
       vaultName: payload.vaultName || "",
       vaultPath: payload.vaultPath || "",
       filePath: payload.filePath,

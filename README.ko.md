@@ -1,6 +1,6 @@
 # GPT to Obsidian Saver
 
-버전 1.5.54는 HTML 코드 추출 후 미리보기 복원 중 `selected assistant changed` 오류로 저장이 중단되는 문제를 수정합니다. 원래 실패했던 저장은 사용자 검증에서 성공했습니다. 일반 채팅 Share 적용과 프로젝트 채팅 Share 제외는 유지됩니다.
+v1.5.72에서는 선택한 답변을 노트로 저장하거나 **Diagram Design**으로 HTML과 원본 문답을 함께 저장할 수 있습니다. 일시적인 공유 링크 오류는 최대 두 번 재시도합니다. Diagram Design을 사용하려면 확장 프로그램과 Native 도우미를 모두 업데이트하세요.
 
 [English](README.md) | [한국어](README.ko.md)
 
@@ -13,6 +13,19 @@ GPT to Obsidian Saver는 ChatGPT 답변을 Obsidian 로컬 Markdown 노트로 �
 이 15초 공개용 데모는 임시 ChatGPT 대화와 Obsidian 테스트 vault만 사용했습니다. 실제 HTML artifact, Save to Obsidian 실행, 생성된 Markdown 노트, 저장된 HTML 학습자료를 순서대로 보여줍니다.
 
 공개용으로 정리한 스크린샷은 [assets/screenshots](assets/screenshots)에서도 확인할 수 있습니다. 옵션 페이지 화면은 로컬 extension ID와 vault path가 노출되지 않도록 별도로 캡처해야 하므로 아직 포함하지 않았습니다.
+
+## Diagram Design
+
+저장된 원본 대화의 답변 아래에서 **Obsidian 저장** 옆 버튼을 사용하세요. 새 요청에는 ChatGPT 사용량이 소모될 수 있습니다. 기존 초안이 있거나 대상이 바뀌면 중단합니다.
+
+시각화할 답변의 **Diagram Design**을 한 번 누르세요. 해당 답변에서 새 분기를 열고 설치된 Diagram Design 또는 [공식 v2.6.235 지침](https://github.com/cathrynlavery/diagram-design/blob/65ed6104138fe07f21a5dd044241b81fa58d91a3/skills/diagram-design/SKILL.md)을 우선 활용하고, 고정 버전에 접근할 수 없으면 [최신 공식 지침](https://github.com/cathrynlavery/diagram-design/blob/main/skills/diagram-design/SKILL.md)을 참조해 단일 HTML을 만들도록 ChatGPT에 요청합니다. 원문 목차와 순서, 수치, 한계, 출처 링크와 그림을 유지하도록 요청합니다. 확장 프로그램의 언어 설정에 따라 한국어 또는 영어로 요청합니다.
+
+- 전송 알림은 ChatGPT에 요청이 등록됐다는 뜻입니다. 웹에서 지침을 이용할 수 없으면 이유를 알려 달라고 요청합니다. Mac용 Codex를 직접 실행하거나 플러그인을 설치하지 않습니다.
+- v1.5.72용 Native 도우미와 Vault 경로가 필요합니다. 일반 대화에서는 선택한 답변의 공유 링크를 만들거나 재사용하고 새 분기로 전송할지 먼저 묻습니다. 링크를 아는 사람이 해당 답변을 볼 수 있습니다. 취소하면 공유·전송·저장하지 않습니다. 개별 공유 버튼이 없으면 멈춥니다. 프로젝트 대화는 공유와 클립보드 접근을 건너뜁니다.
+- 원본과 새 분기 탭을 열어 두세요. 생성이 끝나면 HTML 한 개를 다운로드합니다. Chrome이 저장 위치를 묻는 경우 제안된 파일명으로 저장하세요. 설정한 Vault에 원래 질문·답변을 담은 **Diagram Design** 노트와 HTML 첨부가 함께 저장됩니다. 일반 대화에서는 양쪽에 원본 공유 링크가 들어갑니다. 이전 문답 설정이나 별도의 저장 클릭은 필요 없습니다.
+- HTML이 만들어졌는데 저장이 중단됐다면 보관함을 먼저 확인하세요. 일반 대화의 완성된 분기에서 파일 아래 **Diagram Design 저장**을 눌러 확인하면 기존 원본 답변 링크와 HTML을 함께 저장합니다. 새 분기나 공유 링크를 만들거나 요청을 다시 전송하지 않습니다. 새로고침만으로는 저장되지 않습니다.
+- **요청 전송됨** 뒤에 **Diagram Design 완료**가 표시되는지 확인하세요. 공유 후 실패하면 링크나 다운로드가 남을 수 있습니다. 다시 누르기 전에 해당 분기와 Vault를 확인하세요.
+- 이미 분기가 열렸다면 그 탭에서 진행 상황을 확인하세요. 전송 결과가 불확실해도 자동으로 재전송하지 않습니다. 동일 원본 탭의 분기 요청은 최대 2분 동안 한 번으로 제한됩니다.
 
 ## 기능 요약
 
@@ -43,7 +56,7 @@ Q → A1 → A2 → A3에서 A3를 선택하면 현재 Q/A 본문은 Q와 A3만 
 
 | 플랫폼 | 상태 |
 | --- | --- |
-| Chrome on macOS | URI mode와 native-helper mode를 지원하며 이전 버전의 실제 검증 기록이 있습니다. 1.5.53은 원래 프로젝트 저장의 사용자 성공 보고가 있으며, 에이전트의 새 Native/Vault 검사와 격리 패키지 로드는 실행하지 않았습니다. |
+| Chrome on macOS | URI 및 Native 모드를 지원합니다. [릴리스 검증 범위](RELEASE_CHECKLIST_v1.5.72.md)를 참고하세요. |
 | Chrome on Windows | Obsidian URI 처리가 동작하면 URI mode는 사용할 수 있습니다. Native-helper support는 Experimental이며 이번 릴리스에서 실제 Windows 환경 검증은 하지 않았습니다. |
 | Linux | 로컬 URI 처리 상태에 따라 URI mode는 동작할 수 있습니다. Native-helper mode는 지원하지 않습니다. |
 
@@ -51,13 +64,13 @@ Q → A1 → A2 → A3에서 A3를 선택하면 현재 Q/A 본문은 Q와 A3만 
 
 현재 이 프로젝트는 GitHub Releases를 통해서만 배포되며, Chrome의 Load unpacked 기능으로 설치합니다.
 
-아래 설치 안내는 v1.5.54를 대상으로 합니다. 설치 전에 게시된 릴리스 버전과 checksum을 확인하세요.
+아래 설치 안내는 v1.5.72를 대상으로 합니다. 설치 전에 게시된 릴리스 버전과 checksum을 확인하세요.
 
 Chrome Web Store에서는 제공되지 않습니다. Chrome Web Store 설치, listing, review, 자동 업데이트 동작을 기대하면 안 됩니다.
 
 ## GitHub Releases에서 설치
 
-1. GitHub Release에서 `gpt-to-obsidian-saver-v1.5.54-unpacked-extension.zip`을 다운로드합니다.
+1. GitHub Release에서 `gpt-to-obsidian-saver-v1.5.72-unpacked-extension.zip`을 다운로드합니다.
 2. `SHA256SUMS.txt`로 SHA-256 checksum을 확인합니다.
 3. ZIP 파일을 압축 해제합니다.
 4. `chrome://extensions`를 엽니다.
@@ -103,7 +116,7 @@ Native host의 allowed origin은 Chrome에 표시되는 실제 extension ID와 �
 ### macOS Native Helper
 
 1. `chrome://extensions`에서 extension ID를 복사합니다.
-2. `gpt-to-obsidian-saver-v1.5.54-native-host-macos.zip`을 다운로드하고 압축 해제합니다.
+2. `gpt-to-obsidian-saver-v1.5.72-native-host-macos.zip`을 다운로드하고 압축 해제합니다.
 3. 다음을 실행합니다.
 
 ```sh

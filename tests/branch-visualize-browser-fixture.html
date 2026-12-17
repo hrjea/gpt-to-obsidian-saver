@@ -1,0 +1,287 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<title>Diagram Design branch DOM fixture</title>
+<style>body{font:16px sans-serif;margin:24px}[contenteditable]{border:1px solid;padding:12px;min-height:24px}.case{padding:5px}.pass{color:green}.fail{color:red}</style>
+<h1>Diagram Design branch DOM fixture</h1>
+<p>Synthetic content and intercepted transport. No ChatGPT requests or note writes.</p>
+<div id="results"></div><main id="fixture"></main>
+<script type="module">
+const results=document.querySelector('#results');
+const root=document.querySelector('#fixture');
+const sourceId='11111111-2222-4333-8444-555555555555', targetId='aaaaaaaa-2222-4333-8444-555555555555', messageId='bbbbbbbb-2222-4333-8444-555555555555';
+const origin='https://chatgpt.com', sourceUrl=origin+'/c/'+sourceId, targetUrl=origin+'/c/'+targetId;
+const local=origin+'/c/local-chatgpt%3A'+messageId, web=origin+'/c/WEB:'+messageId;
+const launchUrl=origin+'/branch/'+sourceId+'/'+messageId;
+const locationMock={href:targetUrl};
+const hash=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),b=>b.toString(16).padStart(2,'0')).join('');
+const code=await (await fetch('../branch-visualize.js',{cache:'no-store'})).text();
+// Advance only polling time in this module. Keep the real DOM, Promise ordering,
+// contenteditable input, worker protocol and one-shot grant in the test path.
+let elapsed=0;
+const clock={now:()=>1000+elapsed};
+const tick=(callback,ms)=>ms<=250?setTimeout(()=>{elapsed+=1000;callback();},1):setTimeout(callback,ms);
+new Function('location','Date','setTimeout',code)(locationMock,clock,tick);
+const branch=globalThis.GPT2OBSDiagramBranch;
+let failures=0;
+function report(name,pass,detail='') {
+  const div=document.createElement('div');div.className='case '+(pass?'pass':'fail');
+  div.textContent=(pass?'PASS ':'FAIL ')+name+' '+detail;results.appendChild(div);if(!pass)failures++;
+}
+const notice=()=>document.querySelector('[data-gpt2obs-ui="branch-status"]')?.textContent||'';
+function reset() {
+  elapsed=0;
+  root.replaceChildren();
+  document.querySelectorAll('[data-gpt2obs-ui="branch-status"]').forEach(n=>n.remove());
+}
+const guide='https://github.com/cathrynlavery/diagram-design/blob/main/skills/diagram-design/SKILL.md';
+const responseUrl=origin+'/s/synthetic-diagram';
+const note={project:false,shareUrl:responseUrl,changed:false,settingsHash:'1'.repeat(64),questionHash:'2'.repeat(64)};
+// The current Markdown editor decorates its automatically generated self-link
+// with an aria-hidden widget. Its nested noneditable span is not a tool pill.
+function decorateGuide({editor}, mutate) {
+  const [before,after]=editor.textContent.split(guide);
+  const p=document.createElement('p'),link=document.createElement('span');
+  link.setAttribute('text-link-href',guide);
+  link.setAttribute('data-rich-text-generated-autolink','');
+  link.innerHTML='<span><span data-inline-url-icon aria-hidden="true" contenteditable="false"><span contenteditable="false"><svg><path/></svg></span><span></span></span></span>';
+  const icon=link.querySelector('[data-inline-url-icon]');
+  icon.after(guide);
+  p.append(before,link,after);
+  editor.replaceChildren(p);
+  mutate?.({link,icon,editor});
+}
+async function scenario(name, options={}) {
+  reset();
+  const {modern=false, korean=modern, destination=targetUrl, language='ko', stop='', deny=false,
+    canonical=false, unconfirmed=false, realWorker=false, mode='diagram-design'}=options;
+  locationMock.href=realWorker?launchUrl:destination;
+  root.innerHTML='<div data-message-author-role="assistant">Synthetic answer for visualization.</div>'+
+    '<div class="marker"><span><svg width="10" height="10"></svg></span><span></span><a>Synthetic source</a></div>'+
+    '<form><fieldset><div contenteditable="true" role="textbox" aria-multiline="true"><p><br></p></div><button type="submit">Send</button></fieldset></form>'+
+    '<div role="option" tabindex="0"><span>Visualize</span></div>';
+  const answer=root.firstElementChild, marker=root.querySelector('.marker'),link=marker.querySelector('a');
+  answer.dataset.messageId=messageId;link.href=sourceUrl;
+  if(korean) marker.append('에서 이어짐'); else marker.prepend('Branched from ');
+  const form=root.querySelector('form'),editor=form.querySelector('[contenteditable]'),send=form.querySelector('button');
+  if(modern) {
+    editor.className='ProseMirror'; editor.dataset.composerMarkdown='';
+    send.setAttribute('aria-label',language==='ko'?'보내기':'Send');
+  } else {
+    editor.id='prompt-textarea'; send.id='composer-submit-button';send.dataset.testid='send-button';
+  }
+  let sends=0, authorizations=0, submitted='', menuClicks=0, foreignClicks=0, inputs=0;
+  const job={mode,token:'synthetic-token',version:'test',messageId,note:{...note},fingerprint:await hash(answer.textContent),
+    targetRoute:destination,sourceId,sourceRoute:sourceUrl,language,expires:clock.now()+120000};
+  const nodes={answer,marker,link,form,editor,send,job};
+  options.setup?.(nodes);
+  let stored=[{...job,targetRoute:undefined,sourceTabId:9,targetTabId:1,phase:'pending'}];
+  const key='gpt2obsBranchIntents';
+  const api={runtime:{id:'synthetic-extension'},storage:{session:{
+    async get(){return {[key]:structuredClone(stored)};},
+    async set(value){stored=structuredClone(value[key]);}
+  }},tabs:{async get(id){return {id,url:locationMock.href};},async sendMessage(){return {ok:true,note:job.note};}}};
+  const handler=branch.createBackground(api,'test',clock.now);
+  let claimed=false;
+  globalThis.chrome={runtime:{id:api.runtime.id,sendMessage(msg,callback){
+    if(msg.currentUrl!==locationMock.href) {callback({ok:false,stage:'route-changed',intent:true});return;}
+    if(msg.type.endsWith('authorize')) {
+      authorizations++;
+      if(msg.mode!=='diagram-design'||deny) {callback({ok:false});return;}
+      options.afterGrant?.(nodes);
+    }
+    if(realWorker) {
+      handler(msg,{id:api.runtime.id,frameId:0,tab:{id:1},url:launchUrl}).then(response=>{
+        if(response.wait) locationMock.href=destination;
+        callback(response);
+      });
+    } else if(msg.type.endsWith('claim')) {
+      const response=claimed?{ok:true}:{ok:true,job};claimed=true;callback(response);
+    } else callback({ok:msg.type.endsWith('authorize')});
+  }}};
+  root.querySelector('[role="option"]').addEventListener('click',()=>menuClicks++);
+  root.addEventListener('click',detectForeign,true);
+  function detectForeign(event) {if(event.target.matches('button') && event.target!==send)foreignClicks++;}
+  editor.addEventListener('input',()=>{inputs++;options.input?.(nodes);},{once:true});
+  form.addEventListener('submit',event=>event.preventDefault());
+  send.addEventListener('click',event=>{
+    event.preventDefault();sends++;submitted=editor.textContent;
+    const user=document.createElement('div');user.dataset.messageAuthorRole='user';
+    user.textContent=options.submitted?options.submitted(submitted):submitted;
+    marker.after(user);editor.replaceChildren();
+    if(canonical)locationMock.href=targetUrl;
+    options.afterSend?.(nodes);
+  });
+  const content=branch.createContent('test',()=>language,()=>false);
+  await content.resume();await content.resume();root.removeEventListener('click',detectForeign,true);
+  const expectedSends=stop?0:1;
+  const done=notice()===(language==='ko'?'Diagram Design 요청 전송됨':'Diagram Design request sent');
+  const requestOK=submitted.includes('Diagram Design') && submitted.includes(guide) &&
+    (job.note.project ? !submitted.includes(responseUrl) : submitted.split(responseUrl).length===2 && submitted.includes(language==='ko'?'원본 답변 보기':'View original answer')) &&
+    submitted.includes('65ed6104138fe07f21a5dd044241b81fa58d91a3') && submitted.includes('HTML') &&
+    submitted.includes('SVG') && submitted.includes(language==='ko'?'목차':'headings') &&
+    !submitted.includes('Synthetic answer')&&!submitted.includes('@Visualize');
+  const success=sends===expectedSends && !foreignClicks && !menuClicks && !content.isBusy() &&
+    (expectedSends?requestOK && authorizations===1 && inputs===1 && done===!unconfirmed:
+      !done && notice().includes('중단') && (stop!=='early'||(inputs===0 && authorizations===0))) &&
+    (options.grants===undefined || authorizations===options.grants) && (!options.check || options.check(nodes));
+  report(name,success,'inputs='+inputs+', sends='+sends+', auth='+authorizations+', menu='+menuClicks+
+    (success?'':' — '+notice().split('\n')[0]));
+}
+await scenario('legacy form and canonical destination');
+await scenario('English request',{language:'en'});
+await scenario('WEB draft handoff to a different saved ID',{realWorker:true,destination:web,canonical:true});
+await scenario('local draft handoff',{realWorker:true,destination:local,canonical:true});
+await scenario('Korean source suffix',{korean:true});
+await scenario('no-ID Markdown editor and localized Send',{modern:true,korean:false});
+await scenario('current Chrome flow',{modern:true,realWorker:true,destination:local,canonical:true});
+await scenario('wait for delayed formula rendering',{modern:true,realWorker:true,destination:local,canonical:true,
+  setup:({answer})=>{const complete=answer.textContent;answer.textContent='Unrendered formula';setTimeout(()=>answer.textContent=complete,15);}});
+await scenario('a different answer never becomes eligible',{modern:true,stop:'early',
+  setup:({answer})=>{answer.textContent='Different formula';}});
+await scenario('user draft during rendering survives',{modern:true,stop:'early',
+  setup:({answer,editor})=>{const complete=answer.textContent;answer.textContent='Loading';setTimeout(()=>{editor.textContent='Mine';answer.textContent=complete;},4);},
+  check:({editor})=>editor.textContent==='Mine'});
+await scenario('localized generation prevents composing',{modern:true,stop:'early',
+  setup:({form})=>form.insertAdjacentHTML('beforeend','<button type="button" aria-label="중지"></button>')});
+await scenario('guide and approved response link each own one hidden widget',{modern:true,input:n=>{
+  decorateGuide(n);
+  const guideLink=n.editor.querySelector('[text-link-href]');
+  const proof=guideLink.cloneNode(true);
+  proof.setAttribute('text-link-href',responseUrl);
+  proof.querySelector('[data-inline-url-icon]').nextSibling.textContent=responseUrl;
+  const end=guideLink.nextSibling;
+  end.textContent=end.textContent.replace(responseUrl,'');
+  end.after(proof);
+},submitted:s=>[guide,responseUrl].reduce((t,u)=>t.replace(u,'['+u+']('+u+')'),s)});
+await scenario('changed response link target',{modern:true,stop:'verify',grants:0,input:({editor})=>{
+  const link=document.createElement('a');link.href=origin+'/s/synthetic-other';link.textContent=responseUrl;
+  editor.replaceChildren(editor.textContent.replace(responseUrl,''),link);
+}});
+await scenario('project keeps the diagram private',{setup:({job,link})=>{
+  job.sourceRoute=link.href=origin+'/g/g-p-'+'f'.repeat(32)+'/c/'+sourceId;
+  job.note={...note,project:true,shareUrl:''};
+}});
+await scenario('generated guide link and nested icon',{modern:true,realWorker:true,destination:local,canonical:true,
+  input:decorateGuide});
+await scenario('generated guide link in English',{modern:true,language:'en',input:decorateGuide,
+  submitted:text=>text.replace(guide,'['+guide+']('+guide+')')});
+await scenario('generated self-link without decoration',{modern:true,input:n=>decorateGuide(n,({icon})=>icon.remove())});
+for (const [name,mutate] of [
+  ['wrong rich target',({link})=>link.setAttribute('text-link-href','https://invalid.example/')],
+  ['wrong rich target without icon',({link,icon})=>{icon.remove();link.setAttribute('text-link-href','https://invalid.example/');}],
+  ['missing rich target',({link,icon})=>{icon.remove();link.removeAttribute('text-link-href');}],
+  ['unverified link without autolink marker',({link})=>link.removeAttribute('data-rich-text-generated-autolink')],
+  ['duplicate generated link',({link})=>link.after(link.cloneNode(false))],
+  ['duplicate URL icon',({icon})=>icon.after(icon.cloneNode(true))],
+  ['URL icon outside the link',({link,icon})=>link.after(icon)],
+  ['visible URL widget',({icon})=>icon.removeAttribute('aria-hidden')],
+  ['icon with hidden text',({icon})=>{icon.append('h');icon.nextSibling.textContent=guide.slice(1);}],
+  ['unexpected tool inside URL icon',({icon})=>icon.insertAdjacentHTML('beforeend','<span data-inline-selection-pill></span>')],
+  ['unrelated noneditable next to URL icon',({icon})=>icon.insertAdjacentHTML('afterend','<span contenteditable="false"></span>')],
+  ['unexpected actionable element inside URL icon',({icon})=>icon.insertAdjacentHTML('beforeend','<button></button>')],
+  ['ambiguous alternate target',({link})=>link.setAttribute('href','https://invalid.example/')]
+]) await scenario(name,{modern:true,stop:'verify',grants:0,input:n=>decorateGuide(n,mutate)});
+await scenario('URL decoration already in empty editor is not a blank draft',{modern:true,stop:'early',
+  setup:({editor})=>editor.innerHTML='<span data-rich-text-generated-autolink text-link-href=""></span>'});
+await scenario('rich target changed after grant',{modern:true,input:decorateGuide,stop:'verify',grants:1,
+  afterGrant:({editor})=>editor.querySelector('[text-link-href]').setAttribute('text-link-href','https://invalid.example/')});
+await scenario('icon markup changed after grant',{modern:true,input:decorateGuide,stop:'verify',grants:1,
+  afterGrant:({editor})=>editor.querySelector('[data-inline-url-icon]').classList.add('different')});
+await scenario('current English form',{modern:true,language:'en',korean:false});
+await scenario('legacy Korean label',{setup:({marker,link})=>marker.replaceChildren(link,'에서 브랜치됨')});
+await scenario('retired mode never inserts text',{mode:'visualize',stop:'early'});
+await scenario('missing mode never inserts text',{setup:({job})=>delete job.mode,stop:'early'});
+await scenario('disabled Send can become ready',{input:({send})=>{send.disabled=true;setTimeout(()=>send.disabled=false,1);}});
+await scenario('exact guide auto-link',{input:({editor})=>{
+  const link=document.createElement('a');link.textContent=link.href=guide;
+  const [before,after]=editor.textContent.split(guide);editor.replaceChildren(before,link,after);
+},submitted:text=>text.replace(guide,'['+guide+']('+guide+')')});
+await scenario('existing draft is preserved',{modern:true,stop:'early',setup:({editor})=>editor.textContent='User draft',
+  check:({editor})=>editor.textContent==='User draft'});
+await scenario('whitespace-only edit is preserved',{modern:true,stop:'early',setup:({editor})=>editor.textContent='  ',
+  check:({editor})=>editor.textContent==='  '});
+await scenario('attachment cannot accompany an automatic request',{modern:true,stop:'early',
+  setup:({form})=>form.insertAdjacentHTML('beforeend','<div data-testid="attachment-tile"></div>')});
+await scenario('attachment added during approval',{modern:true,stop:'verify',
+  afterGrant:({form})=>form.insertAdjacentHTML('beforeend','<div data-testid="attachment-tile"></div>')});
+await scenario('draft during focus is preserved',{stop:'early',setup:({editor})=>editor.addEventListener('focus',()=>editor.textContent='User draft'),
+  check:({editor})=>editor.textContent==='User draft'});
+await scenario('wrong answer hash',{stop:'early',setup:({job})=>job.fingerprint='0'.repeat(64)});
+await scenario('wrong source link',{modern:true,stop:'early',setup:({link})=>link.href=targetUrl});
+await scenario('link title cannot fake the Korean label',{modern:true,stop:'early',setup:({marker,link})=>{
+  marker.replaceChildren(link);link.textContent='Synthetic source에서 이어짐';
+}});
+await scenario('body link cannot be a source marker',{stop:'early',setup:({answer,marker})=>answer.append(marker)});
+await scenario('duplicate markers',{stop:'early',setup:({marker})=>marker.after(marker.cloneNode(true))});
+await scenario('duplicate editors across layouts',{stop:'early',setup:({editor})=>editor.insertAdjacentHTML('afterend',
+  '<div role="textbox" contenteditable="true" class="ProseMirror" aria-multiline="true" data-composer-markdown><p><br></p></div>')});
+await scenario('foreign form never supplies Send',{stop:'verify',setup:({send})=>{const other=document.createElement('form');root.append(other);other.append(send);}});
+await scenario('unrelated submit in another form is ignored',{modern:true,setup:()=>root.insertAdjacentHTML('beforeend','<form><button type="submit" aria-label="보내기">Other</button></form>')});
+await scenario('ambiguous localized Send',{modern:true,stop:'verify',setup:({send})=>send.after(send.cloneNode(true))});
+await scenario('submit reassigned to a different form',{modern:true,stop:'verify',setup:({send})=>{
+  root.insertAdjacentHTML('beforeend','<form id="other"></form>');send.setAttribute('form','other');
+}});
+await scenario('submit in a different fieldset',{modern:true,stop:'verify',setup:({send,form})=>form.append(send)});
+await scenario('same-label replacement during authorization',{modern:true,stop:'verify',
+  afterGrant:({send})=>send.replaceWith(send.cloneNode(true))});
+await scenario('unrecognized submit label',{modern:true,stop:'verify',setup:({send})=>send.setAttribute('aria-label','공유')});
+await scenario('disabled Send',{stop:'verify',setup:({send})=>send.disabled=true});
+await scenario('unexpected pill',{stop:'verify',input:({editor})=>editor.insertAdjacentHTML('beforeend','<span data-inline-selection-pill data-id="plugin:visualize"></span>')});
+await scenario('wrong auto-link target',{stop:'verify',input:({editor})=>{
+  const a=document.createElement('a');a.href='https://invalid.example/';a.textContent=editor.textContent;editor.replaceChildren(a);
+}});
+await scenario('authorization denied',{stop:'verify',deny:true});
+await scenario('draft drift during authorization',{stop:'verify',afterGrant:({editor})=>editor.append(' changed')});
+await scenario('same text with changed markup',{stop:'verify',afterGrant:({editor})=>editor.innerHTML='<strong>'+editor.textContent+'</strong>'});
+await scenario('answer drift during authorization',{stop:'verify',afterGrant:({answer})=>answer.textContent='Changed'});
+await scenario('source label drift during authorization',{stop:'verify',afterGrant:({marker,link})=>marker.replaceChildren(link)});
+await scenario('second marker during authorization',{stop:'verify',afterGrant:({marker})=>marker.after(marker.cloneNode(true))});
+await scenario('duplicate answer during authorization',{stop:'verify',afterGrant:({answer})=>answer.before(answer.cloneNode(true))});
+await scenario('editor replacement during authorization',{stop:'verify',afterGrant:({editor})=>editor.replaceWith(editor.cloneNode(true))});
+await scenario('WEB route drift before Send',{destination:web,stop:'verify',afterGrant:()=>locationMock.href=targetUrl});
+await scenario('local route drift before Send',{destination:local,stop:'verify',afterGrant:()=>locationMock.href=targetUrl});
+await scenario('wrong post-send source route is never a success',{destination:local,unconfirmed:true,afterSend:()=>locationMock.href=sourceUrl});
+await scenario('canonical route cannot change after Send',{unconfirmed:true,afterSend:()=>locationMock.href=sourceUrl});
+await scenario('unconfirmed submission is never retried',{unconfirmed:true,submitted:()=> 'Different user turn'});
+// A known attempt must not disappear silently between polling and job delivery.
+for (const scenario of ['claim-denied','claim-disappeared','claim-immediate-denial','no-intent']) {
+  document.querySelectorAll('[data-gpt2obs-ui="branch-status"]').forEach(n=>n.remove());
+  root.replaceChildren();
+  let polls=0,otherMessages=0;
+  globalThis.chrome={runtime:{id:'synthetic-extension',sendMessage(msg,callback){
+    if(!msg.type.endsWith('claim')) { otherMessages++;callback({ok:false});return; }
+    polls++;
+    if(scenario==='no-intent')callback({ok:true});
+    else if(scenario==='claim-immediate-denial')callback({ok:false,stage:'route-changed',intent:true});
+    else if(polls===1)callback({ok:true,wait:true});
+    else callback(scenario==='claim-denied'?{ok:false,stage:'route-changed'}:{ok:true});
+  }}};
+  const content=branch.createContent('test',()=> 'ko',()=>false);
+  await content.resume();await content.resume();
+  const notice=document.querySelector('[data-gpt2obs-ui="branch-status"]')?.textContent||'';
+  report(scenario,otherMessages===0 && polls===(['no-intent','claim-immediate-denial'].includes(scenario)?1:2) &&
+    (scenario==='no-intent'?!notice:notice.includes('중단')));
+}
+// Check the real save converter with the new adjacent button present.
+root.replaceChildren();
+const msg=document.createElement('div');msg.dataset.messageAuthorRole='assistant';msg.dataset.messageId=messageId;msg.innerHTML='<div class="markdown"><p>Synthetic saved answer.</p></div>';root.append(msg);
+globalThis.__GPT_OBSIDIAN_ENABLE_TEST_HOOKS__=true;
+chrome.storage={sync:{get(_k,cb){setTimeout(()=>cb({uiLanguage:'ko'}),0);}},local:{get(_k,cb){cb({htmlSaveDirMigratedFromSync:true});}},onChanged:{addListener(){}}};
+chrome.runtime.sendMessage=(_msg,cb)=>cb({ok:true});
+new Function('location',await (await fetch('../content.js',{cache:'no-store'})).text())(locationMock);
+await new Promise(r=>setTimeout(r,30));
+const save=msg.querySelector('.gpt2obs-btn');
+const hooks=__GPT_OBSIDIAN_TEST_HOOKS__;
+const markdown=hooks.htmlToMarkdown(hooks.extractAssistantMessageHTML(save));
+const diagram=msg.querySelector('.gpt2obs-diagram-btn');
+report('only Diagram Design next to Save',!!diagram && save?.nextElementSibling===diagram && !msg.querySelector('.gpt2obs-visualize-btn'));
+report('localized Diagram Design tooltip',diagram?.textContent==='Diagram Design' && diagram.title.includes('분기'));
+report('save excludes action chrome',!markdown.includes('Diagram Design')&&markdown.includes('Synthetic saved answer.')&&!markdown.includes('시각화')&&!markdown.includes('Branch & visualize')&&!markdown.includes('Obsidian'));
+const stale=document.createElement('button');stale.dataset.gpt2obsUi='branch';stale.className='gpt2obs-visualize-btn';stale.textContent='분기해서 시각화';
+save.after(stale);await new Promise(r=>setTimeout(r,30));
+report('reinjection removes obsolete action',!stale.isConnected && save.nextElementSibling?.classList.contains('gpt2obs-diagram-btn'));
+report('Diagram Design injection stays unique',msg.querySelectorAll('.gpt2obs-diagram-btn').length===1);
+document.title=failures?'FAIL '+failures+' Diagram Design DOM':'PASS Diagram Design DOM';
+document.body.dataset.testResult=failures?'FAIL':'PASS';
+</script>

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from contextlib import ExitStack
 import hashlib
 from html import escape as html_escape, unescape as html_unescape
 from html.parser import HTMLParser
@@ -37,6 +38,104 @@ ANCHOR_HREF_RE = re.compile(r'(<a\b[^>]*?\bhref\s*=\s*)(["\'])(.*?)\2', re.I | r
 
 class NativeHostError(Exception):
     pass
+
+
+DIAGRAM_SHARE_URL = re.compile(r"https://chatgpt\.com/(?:s|share)/[A-Za-z0-9_-]{1,256}")
+
+
+class DiagramDocument(HTMLParser):
+    """Observe tags in the downloaded document without loading or running it."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.body = None
+        self.closed_body = self.closed_html = self.has_svg = self.has_html = False
+        self.links = []
+        self.anchor = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "html":
+            self.has_html = True
+        if tag == "body":
+            if self.body or not self.has_html:
+                raise NativeHostError("invalid diagram body")
+            self.body = (*self.getpos(), len(self.get_starttag_text()))
+        if not self.body or self.closed_body:
+            return
+        if tag == "svg":
+            self.has_svg = True
+        if tag == "a":
+            hrefs = [value or "" for name, value in attrs if name == "href"]
+            if len(hrefs) > 1:
+                raise NativeHostError("ambiguous diagram link")
+            self.anchor = [hrefs[0].strip() if hrefs else "", ""]
+            self.links.append(self.anchor)
+
+    def handle_data(self, data):
+        if self.anchor is not None:
+            self.anchor[1] += data
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.anchor = None
+        elif tag == "body" and self.body:
+            self.closed_body = True
+        elif tag == "html" and self.closed_body:
+            self.closed_html = True
+
+
+def validate_diagram_note(message):
+    meta = message.get("diagramNote")
+    raw = message.get("content")
+    if (not isinstance(meta, dict) or type(meta.get("project")) is not bool
+            or meta.get("language") not in ("ko", "en") or not isinstance(raw, str)
+            or not raw.startswith("---\n") or raw.count(ATTACHMENT_MARKER) != 1
+            or DETAILED_MARKDOWN_MARKER in raw or message.get("downloadedMarkdown")
+            or message.get("attachments") or message.get("allowPartialAttachments")
+            or not isinstance(message.get("downloadedAttachments"), list)
+            or len(message["downloadedAttachments"]) != 1
+            or not isinstance(message.get("attachmentNames"), list) or len(message["attachmentNames"]) != 1):
+        raise NativeHostError("invalid diagram note or attachment manifest")
+    header, sep, body = raw[4:].partition("\n---\n")
+    fields = [line for line in header.splitlines() if line.startswith(
+        ("chatgpt_share_url:", "share_scope:", "conversation_share_url:", "target_turn_id:"))]
+    url = meta.get("shareUrl")
+    if not sep or ATTACHMENT_MARKER not in body:
+        raise NativeHostError("invalid diagram note format")
+    if meta["project"]:
+        if url != "" or fields:
+            raise NativeHostError("project diagram cannot include Share metadata")
+    elif (not isinstance(url, str) or not DIAGRAM_SHARE_URL.fullmatch(url)
+          or fields != [f'chatgpt_share_url: "{url}"', "share_scope: response"]
+          or f"]({url})" not in body.split(ATTACHMENT_MARKER, 1)[0]):
+        raise NativeHostError("diagram response link mismatch")
+
+
+def diagram_html(content, meta):
+    page = DiagramDocument()
+    page.feed(content)
+    page.close()
+    if not page.closed_html or not page.has_svg:
+        raise NativeHostError("diagram must be a complete HTML document with inline SVG")
+    url = meta["shareUrl"]
+    for href, label in page.links:
+        if (re.match(r"https?://(?:chatgpt\.com|chat\.openai\.com)/(?:s|share)/", href, re.I)
+                or "원본 답변 보기" in label or "view original answer" in label.lower()):
+            if not url or href != url:
+                raise NativeHostError("diagram contains an unexpected response link")
+    if not url or any(href == url and label.strip() for href, label in page.links):
+        return content
+    # The generator can omit the requested header. Repair only the Vault copy
+    # using the already checked URL. Never edit the user's original download.
+    line, column, length = page.body
+    offset = sum(len(part) + 1 for part in content.split("\n", line - 1)[:-1]) + column + length
+    label = "원본 답변 보기" if meta["language"] == "ko" else "View original answer"
+    link = (f'\n<nav aria-label="Diagram Design" style="padding:12px 18px;background:#fff">'
+            f'<a href="{html_escape(url, quote=True)}" rel="noopener noreferrer" '
+            f'style="color:#1556ad;text-decoration:underline">{label}</a></nav>\n')
+    result = content[:offset] + link + content[offset:]
+    if len(result) > MAX_ATTACHMENT_CHARS:
+        raise NativeHostError("diagram attachment is too large")
+    return result
 
 
 class HtmlIdCollector(HTMLParser):
@@ -447,13 +546,33 @@ def note_relative_link_path(note_parent, target):
     return rel_path.replace(os.sep, "/").replace("\\", "/")
 
 
-def save_attachment_to_target(target, vault_path, note_parent, content, source="", requested_name=""):
+def write_diagram_file(path, data, writes):
+    # Register only files created exclusively for this pair. A replaced file,
+    # a pre-existing note or the user's original download is never rolled back.
+    def undo(identity):
+        try:
+            if os.path.samestat(path.lstat(), identity):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+
+    with path.open("xb") as handle:
+        writes.callback(undo, os.fstat(handle.fileno()))
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def save_attachment_to_target(target, vault_path, note_parent, content, source="", requested_name="", writes=None):
     target = target.resolve()
     if not is_relative_to(target, vault_path):
         raise NativeHostError("resolved attachment path escapes vaultPath")
 
     encoded = content.encode("utf-8")
-    target.write_bytes(encoded)
+    if writes is not None:
+        write_diagram_file(target, encoded, writes)
+    else:
+        target.write_bytes(encoded)
     relative_path_from_vault = target.relative_to(vault_path).as_posix()
     saved = {
         "name": target.name,
@@ -665,7 +784,9 @@ def normalize_attachment_names(value):
     return names
 
 
-def save_attachments(message, vault_path, note_parent):
+def save_attachments(message, vault_path, note_parent, writes=None):
+    if "diagramNote" in message:
+        validate_diagram_note(message)
     attachments = message.get("attachments") or []
     downloaded_attachments = message.get("downloadedAttachments") or []
     if not isinstance(attachments, list):
@@ -699,6 +820,12 @@ def save_attachments(message, vault_path, note_parent):
     offset = len(attachments)
     for index, asset in enumerate(downloaded_attachments, start=1):
         name, content, _source = read_downloaded_attachment_content(asset, offset + index)
+        if "diagramNote" in message:
+            actual = re.sub(r" \(\d+\)(?=\.html?$)", "", _source.name, flags=re.I)
+            if (message["attachmentNames"] != [name] or asset.get("name") != name
+                    or filename_key(actual) != filename_key(name) or Path(asset["sourcePath"]).is_symlink()):
+                raise NativeHostError("diagram download name mismatch")
+            content = diagram_html(content, message["diagramNote"])
         encoded = content.encode("utf-8")
         total_bytes += len(encoded)
         if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES:
@@ -791,6 +918,7 @@ def save_attachments(message, vault_path, note_parent):
                 rewritten,
                 record["source"],
                 record["name"],
+                writes,
             ))
 
     written_requested_names = [item["requestedName"] for item in saved]
@@ -865,25 +993,31 @@ def save_note(message):
         raise NativeHostError("resolved unique note path escapes vaultPath")
 
     content = str(message.get("content") or "").replace("\r\n", "\n")
-    saved_attachments, warnings, attachment_audit = save_attachments(message, vault_path, note_path.parent)
-    links = attachment_links(saved_attachments)
-
-    content = replace_attached_html_code_blocks(
-        content,
-        saved_attachments,
-        message.get("htmlCodeBlockReplacementText")
-    )
-    content = replace_attachment_marker(content, links)
-    content, detailed_markdown = replace_downloaded_markdown_marker(
-        content,
-        message.get("downloadedMarkdown"),
-    )
-
-    note_path.parent.mkdir(parents=True, exist_ok=True)
-    with note_path.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
+    with ExitStack() as stack:
+        writes = stack if "diagramNote" in message else None
+        saved_attachments, warnings, attachment_audit = save_attachments(message, vault_path, note_path.parent, writes)
+        links = attachment_links(saved_attachments)
+        content = replace_attached_html_code_blocks(
+            content,
+            saved_attachments,
+            message.get("htmlCodeBlockReplacementText")
+        )
+        content = replace_attachment_marker(content, links)
+        content, detailed_markdown = replace_downloaded_markdown_marker(
+            content,
+            message.get("downloadedMarkdown"),
+        )
+        note_path.parent.mkdir(parents=True, exist_ok=True)
+        if writes is not None:
+            if not attachment_audit["complete"] or attachment_audit["writtenCount"] != 1:
+                raise NativeHostError("incomplete diagram attachment audit")
+            write_diagram_file(note_path, content.encode("utf-8"), writes)
+            stack.pop_all()
+        else:
+            with note_path.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
     maybe_open_saved_note(message, vault_path, note_path, warnings)
 
     note_bytes = content.encode("utf-8")
@@ -902,6 +1036,19 @@ def save_note(message):
 def handle_message(message):
     action = message.get("action")
     if action == "ping":
+        if "diagram" in message:
+            target = message["diagram"]
+            if not isinstance(target, dict):
+                raise NativeHostError("invalid diagram destination")
+            vault = validate_vault_path(target.get("vaultPath"))
+            note = resolve_note_path(vault, target.get("filePath"))
+            directory = resolve_html_save_dir(target.get("htmlSaveDir"), vault)
+            for folder in (note.parent, directory):
+                while folder != vault and not folder.exists():
+                    folder = folder.parent
+                if not folder.is_dir() or not os.access(folder, os.W_OK):
+                    raise NativeHostError("diagram destination is not writable")
+            return {"ok": True, "pong": True, "diagramNote": 1}
         return {"ok": True, "pong": True}
     if action == "save-note":
         return save_note(message)

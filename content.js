@@ -1,7 +1,7 @@
 
-// content.js (1.5.54) — HTML→Markdown conversion for Obsidian-friendly content
+// content.js (1.5.72) — HTML→Markdown conversion for Obsidian-friendly content
 (function() {
-  const VERSION = "1.5.54";
+  const VERSION = "1.5.72";
   const STATE_KEY = "__gptToObsidianSaverState";
   const state = globalThis[STATE_KEY] || (globalThis[STATE_KEY] = {});
   state.generation = (state.generation || 0) + 1;
@@ -18,6 +18,9 @@
   const GENERATED_MARKDOWN_AMBIGUITY_STABILITY_MS = 1200;
   const RUNTIME_POLL_INTERVAL_MS = 1000;
   const RUNTIME_PING_TIMEOUT_MS = 1500;
+  // Rendering a large response's Share preview can delay Chrome's reply.
+  // Wait for the original ping. Never retry a Share action or a send here.
+  const DIAGRAM_RUNTIME_PING_TIMEOUT_MS = 8000;
   const RUNTIME_PING_TYPE = "gpt2obs-runtime-ping";
   const NATIVE_PREFLIGHT_TYPE = "gpt2obs-native-preflight";
   const CLIPBOARD_PERMISSION_REQUEST_TYPE = "gpt2obs-request-clipboard-read-permission";
@@ -29,6 +32,8 @@
   const SHARE_DIALOG_TIMEOUT_MS = 10000;
   const SHARE_URL_TIMEOUT_MS = 15000;
   const SHARE_POLL_MS = 100;
+  const SHARE_RETRY_DELAYS_MS = [350, 900];
+  const SHARE_RETRY_WAIT_MS = 3000;
   const VERIFIED_RESPONSE_SHARE_SURFACE_MISSING = "verified response Share surface is missing or ambiguous";
   const RESPONSE_SHARE_IFRAME_DUPLICATED = "response Share duplicated the verified A2 iframe source";
   const RESPONSE_SHARE_IFRAME_RELOCATION_MISMATCH = "response Share iframe relocation did not preserve the A2 source proof";
@@ -39,7 +44,12 @@
   const I18N = {
     en: {
       saveButton: "Save to Obsidian",
+      diagramConsentTitle: "Diagram Design · HTML and Obsidian note",
+      diagramExistingConsent: "Download the existing HTML once and save it with the original question and answer in Obsidian. The link already in the request will be included in both files. Anyone with that link may be able to view the shared answer.\n\nNo new branch, Share, clipboard access or ChatGPT request. Existing files are kept. Check your vault first to avoid a second copy.",
+      diagramConsent: "Create or reuse a link to this response only. Anyone with the link may be able to read the shared answer. The link will be sent in one new ChatGPT branch and included in its HTML and in your Obsidian note.\n\nCopying the link may replace the clipboard. The extension may request optional clipboard access and read once after a new copy confirmation to verify the link.\n\nContinue to send the request, download one HTML file, and save it with the original question and answer. Cancel to stop before sharing, sending, or saving.",
+      diagramProjectConsent: "Send one Diagram Design request in a new ChatGPT branch. When ready, download one HTML file and save it with the original question and answer in Obsidian. Project conversations skip sharing and clipboard access.",
       savingButton: "Saving…",
+      retryShare: "Retrying share link",
       untitledQuestion: "Untitled question",
       summaryTitle: "Summary title",
       questionHeading: "Question",
@@ -121,7 +131,12 @@
     },
     ko: {
       savingButton: "\uC800\uC7A5 \uC911…",
+      retryShare: "공유 링크 재시도",
       saveButton: "Obsidian 저장",
+      diagramConsentTitle: "Diagram Design · HTML과 Obsidian 노트",
+      diagramExistingConsent: "완성된 HTML 한 개를 내려받고 원본 질문·답변과 함께 Obsidian에 저장합니다. 이전 요청에 있는 원본 답변 링크를 두 파일에 넣습니다. 링크를 아는 사람은 공유된 답변을 볼 수 있습니다.\n\n새 분기나 공유 링크를 만들지 않으며, 클립보드를 읽거나 ChatGPT에 다시 전송하지 않습니다. 기존 파일은 유지하므로 중복 저장 전에 보관함을 확인하세요.",
+      diagramConsent: "선택한 답변만 공유하는 링크를 만들거나 기존 링크를 사용합니다. 링크를 아는 사람은 공유된 답변을 볼 수 있습니다. 이 링크는 ChatGPT 새 분기에 한 번 전송하며 HTML과 Obsidian 노트 양쪽에 넣습니다.\n\n링크 복사로 클립보드가 바뀔 수 있습니다. 선택적 읽기 권한을 요청하고 이번 복사가 확인되면 링크 확인을 위해 한 번 읽을 수 있습니다.\n\n계속하면 요청을 전송하고 완성된 HTML 파일 한 개를 내려받아 원본 질문·답변과 함께 저장합니다. 취소하면 공유·전송·저장하지 않습니다.",
+      diagramProjectConsent: "ChatGPT 새 분기에서 Diagram Design 요청을 한 번 전송합니다. 완성된 HTML 파일 한 개를 내려받아 원본 질문·답변과 함께 Obsidian에 저장합니다. 프로젝트 대화에서는 공유와 클립보드 접근을 건너뜁니다.",
       untitledQuestion: "제목 없는 질문",
       summaryTitle: "요약 제목",
       questionHeading: "질문",
@@ -244,7 +259,16 @@
     return I18N[language]?.[key] || I18N[DEFAULT_LANGUAGE][key] || key;
   }
 
+  const diagramBranch = globalThis.GPT2OBSDiagramBranch?.createContent(
+    VERSION, () => normalizeLanguage(settings.uiLanguage),
+    () => state.activeSaves.size > 0 || state.activeVisualizeAttempts.size > 0,
+    { getTurns: getAllMessageNodes, getRole: roleAttrForNode, getMessageId: messageIdForNode,
+      getUserText: questionNodeToPlainText, prepareNote: prepareDiagramNote, captureNote: captureDiagramNote,
+      prepareExisting: prepareExistingDiagram }
+  );
+
   function updateInjectedButtonText() {
+    diagramBranch?.updateLabels();
     document.querySelectorAll(".gpt2obs-btn").forEach((button) => {
       if (button.dataset.gpt2obsBusy !== "true") {
         button.textContent = t("saveButton");
@@ -285,11 +309,14 @@
     callback();
   }
 
+  let resolveDiagramSettings;
+  const diagramSettingsReady = new Promise(resolve => { resolveDiagramSettings = resolve; });
   chrome.storage.sync.get(LEGACY_SYNC_KEYS, (syncState) => {
     chrome.storage.local.get(LOCAL_KEYS, (localState) => {
       migrateHtmlSaveDir(syncState, localState, () => {
         applySyncSettings(syncState);
         applyLocalSettings(localState);
+        resolveDiagramSettings();
         logBuildDiagnostic();
         updateInjectedButtonText();
       });
@@ -1268,7 +1295,7 @@
       : "";
     const title = makeTitle(questionText || answerText);
     const filePath = buildFilePath(title);
-    const currentTurn = currentAssistantNode.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     const targetTurnId = String(currentTurn?.getAttribute?.("data-turn-id") || "").trim();
     const markdown = mode === "direct-visualize"
       ? buildDirectVisualizeShareMarkdownDraft({ title, sourceUrl, questionText, explanationText, richArtifactsExpected })
@@ -1458,7 +1485,7 @@
     recordRuntimeFailure(t("runtimeUnavailable"), "runtime-missing");
   }
 
-  async function saveObsidianNote({vaultName, vaultPath, filePath, content, attachments, downloadedAttachments, downloadedMarkdown, attachmentNames, allowPartialAttachments = false, htmlSaveDir, fallbackUri}, options = {}) {
+  async function saveObsidianNote({vaultName, vaultPath, filePath, content, attachments, downloadedAttachments, downloadedMarkdown, attachmentNames, allowPartialAttachments = false, htmlSaveDir, fallbackUri, diagramNote}, options = {}) {
     const runtimeGuard = options.runtimeGuard || null;
     const sender = options.sendMessage || sendExtensionMessage;
     const openUri = options.openUri || openObsidianURIDirectly;
@@ -1550,7 +1577,8 @@
     const response = await awaitWithRuntimeGuard(
       sender({
         type: "save-obsidian-note",
-        payload: { vaultName, vaultPath, filePath, content, attachments, downloadedAttachments, downloadedMarkdown, attachmentNames, allowPartialAttachments, htmlSaveDir, fallbackUri, htmlCodeBlockReplacementText: t("htmlAttachmentSavedLine") }
+        payload: { vaultName, vaultPath, filePath, content, attachments, downloadedAttachments, downloadedMarkdown, attachmentNames, allowPartialAttachments, htmlSaveDir, fallbackUri,
+          ...(diagramNote ? { diagramNote } : {}), htmlCodeBlockReplacementText: t("htmlAttachmentSavedLine") }
       }, { phase: "native-save" }),
       runtimeGuard,
       "native-save-wait"
@@ -1607,10 +1635,38 @@
     } catch { return ""; }
   }
 
+  // Search-unit DOM: a grouped turn may contain both a question and an answer.
+  // Only accept one corroborated role and one native message ID per unit.
+  function searchUnitInfo(node, allowMergedProvenance = false) {
+    const key = node?.getAttribute?.("data-chatgpt-search-unit-key") || "";
+    const role = /:\d+:(user|assistant)$/.exec(key)?.[1] || "";
+    if (!role || node.parentElement?.closest?.("[data-chatgpt-search-unit-key]") ||
+        node.querySelector?.("[data-chatgpt-search-unit-key], [data-message-author-role]")) return null;
+    const ids = [...new Set(String(node.getAttribute("data-chatgpt-search-message-ids") || "").trim().split(/\s+/).filter(Boolean))];
+    if (!ids.length || (ids.length !== 1 && !allowMergedProvenance)) return null;
+    const content = nodesIncludingRoot(node, "[data-content-search-unit-key]");
+    if (content.length !== 1 || content[0].getAttribute("data-content-search-unit-key") !== key) return null;
+    const headings = Array.from(node.querySelectorAll("h4[data-conversation-role]"));
+    if (role === "assistant") {
+      if (headings.length !== 1 || headings[0].parentElement !== node || headings[0].getAttribute("data-conversation-role") !== role) return null;
+    } else if (headings.length || !node.classList?.contains("group/user-message")) return null;
+    return { role, messageId: ids.length === 1 ? ids[0] : "", ids };
+  }
+
+  function messageIdForNode(node) {
+    return String(node?.getAttribute?.("data-message-id") || searchUnitInfo(node)?.messageId || "");
+  }
+
+  function closestConversationTurn(node) {
+    const unit = node?.closest?.("[data-chatgpt-search-unit-key]");
+    return unit || node?.closest?.("[data-testid^='conversation-turn-']") || null;
+  }
+
   function closestMessageContainer(el) {
+    const unit = el?.closest?.("[data-chatgpt-search-unit-key]");
+    if (unit) return searchUnitInfo(unit) ? unit : null;
     return el?.closest?.('[data-message-author-role]') ||
-      el?.closest?.('article, li, [role="listitem"]') ||
-      null;
+      el?.closest?.('article, li, [role="listitem"]') || null;
   }
 
   function closestArtifactContainer(el) {
@@ -1619,7 +1675,7 @@
     // GPT 5.6 can render generated file cards as siblings of the narrow
     // data-message-author-role node. Keep answer conversion scoped to the
     // message, but inspect the complete conversation turn for artifacts.
-    const turn = el.closest?.("[data-testid^='conversation-turn-']");
+    const turn = closestConversationTurn(el);
     if (turn) return turn;
 
     const message = closestMessageContainer(el);
@@ -1636,7 +1692,7 @@
   }
 
   function roleAttrForNode(el) {
-    return String(el?.getAttribute?.("data-message-author-role") || "").toLowerCase();
+    return String(el?.getAttribute?.("data-message-author-role") || searchUnitInfo(el)?.role || "").toLowerCase();
   }
 
   function getMessageRole(node) {
@@ -1644,6 +1700,7 @@
     if (roleAttr.includes("user")) return "user";
     if (roleAttr.includes("assistant")) return "assistant";
 
+    if (node?.matches?.("[data-chatgpt-search-unit-key]")) return "";
     const txt = node?.textContent?.slice(0, 80) || "";
     if (/^(You|사용자)\b/i.test(txt.trim())) return "user";
     if (node?.matches?.("article") && txt.trim()) return "assistant";
@@ -1665,7 +1722,10 @@
 
   function getAllMessageNodes() {
     const root = document.querySelector('main') || document.body;
-    const roleNodes = dedupeMessageNodes(Array.from(root.querySelectorAll('[data-message-author-role]')));
+    const roleNodes = dedupeMessageNodes([
+      ...root.querySelectorAll('[data-message-author-role]'),
+      ...root.querySelectorAll('[data-chatgpt-search-unit-key]')
+    ].sort((a, b) => (a.compareDocumentPosition?.(b) & 2) ? 1 : (a.compareDocumentPosition?.(b) & 4) ? -1 : 0));
     if (roleNodes.length) return roleNodes;
     return dedupeMessageNodes(Array.from(root.querySelectorAll('article, li, [role="listitem"]')));
   }
@@ -1788,14 +1848,14 @@
   }
 
   function hasEarlierAssistantResponseVariant(currentAssistantNode) {
-    const currentTurn = currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     const turnRoot = currentTurn || currentAssistantNode;
     if (!turnRoot?.querySelectorAll) return false;
     return nodesIncludingRoot(turnRoot, "button, [role='button']").some(control => {
       const label = String(control.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
       if (!/^(?:previous response|이전 응답)$/i.test(label)) return false;
       if (!isVisibleEnabledControl(control)) return false;
-      const controlTurn = control.closest?.("[data-testid^='conversation-turn-']") || null;
+      const controlTurn = closestConversationTurn(control) || null;
       return !currentTurn || controlTurn === currentTurn;
     });
   }
@@ -2099,7 +2159,7 @@
     const title = button.getAttribute("title") || "";
     const marker = `${text} ${aria} ${testid} ${title}`;
 
-    if (button.classList?.contains("gpt2obs-btn") || text === "Obsidian 저장" || text === "Save to Obsidian") return true;
+    if (button.classList?.contains("gpt2obs-btn") || button.classList?.contains("gpt2obs-visualize-btn") || button.classList?.contains("gpt2obs-diagram-btn") || text === "Obsidian 저장" || text === "Save to Obsidian") return true;
     if (/citation|source|출처|인용|근거/i.test(marker)) return false;
     if (!text) return true;
 
@@ -2112,7 +2172,7 @@
       root.querySelectorAll("button").forEach(button => {
         if (shouldRemoveButton(button)) button.remove();
       });
-      root.querySelectorAll("nav, menu, style, svg, path").forEach(n => n.remove());
+      root.querySelectorAll("nav, menu, style, svg, path, h4.sr-only[data-conversation-role]").forEach(n => n.remove());
     } catch {}
   }
 
@@ -2435,6 +2495,13 @@
         entries.push({ turn, order, ambiguous: true, role: "" });
       }
     });
+    for (const node of scope.querySelectorAll?.("[data-chatgpt-search-unit-key]") || []) {
+      if (topLevelRoots.some(turn => turn.contains?.(node))) continue;
+      const info = searchUnitInfo(node);
+      entries.push({ turn: node, node, role: info?.role || "", ambiguous: !info });
+    }
+    entries.sort((a, b) => (a.turn.compareDocumentPosition?.(b.turn) & 2) ? 1 : (a.turn.compareDocumentPosition?.(b.turn) & 4) ? -1 : 0);
+    entries.forEach((entry, order) => { entry.order = order; });
     return entries;
   }
 
@@ -2470,7 +2537,7 @@
     const turnId = String(
       turn.getAttribute?.("data-turn-id") ||
       turn.getAttribute?.("data-message-id") ||
-      node.getAttribute?.("data-message-id") ||
+      messageIdForNode(node) ||
       ""
     ).trim();
     const testId = String(turn.getAttribute?.("data-testid") || "").trim();
@@ -2489,7 +2556,7 @@
     if (!turn) return "";
     const turnId = String(
       turn.getAttribute?.("data-turn-id") ||
-      turn.getAttribute?.("data-message-id") ||
+      messageIdForNode(turn) ||
       ""
     ).trim();
     const testId = String(turn.getAttribute?.("data-testid") || "").trim();
@@ -2518,7 +2585,7 @@
   // attributes and text are evidence, never a remount-capable identity.
   function supplementalCanonicalTurnScope(candidate) {
     if (!candidate) return null;
-    const conversationTurn = candidate.closest?.("[data-testid^='conversation-turn-']") || null;
+    const conversationTurn = closestConversationTurn(candidate) || null;
     if (conversationTurn) return conversationTurn;
     const declaredTurn = candidate.closest?.("[data-turn]") || null;
     if (declaredTurn) return declaredTurn;
@@ -2531,6 +2598,7 @@
   }
 
   function supplementalStableTurnId(turnScope, node) {
+    if (turnScope?.matches?.("[data-chatgpt-search-unit-key]")) return searchUnitInfo(turnScope)?.messageId || "";
     const messageScope = node?.closest?.("[data-message-id]") || null;
     const scopedMessageId = messageScope && turnScope?.contains?.(messageScope)
       ? messageScope.getAttribute?.("data-message-id")
@@ -2545,6 +2613,16 @@
 
   function supplementalShareEntryForTurnScope(turnScope) {
     if (!turnScope) return null;
+    if (turnScope.matches?.("[data-chatgpt-search-unit-key]")) {
+      const info = searchUnitInfo(turnScope, true);
+      const provenanceOnly = !!info && info.ids.length > 1;
+      return { node: turnScope, role: info?.role || "", turnId: info?.messageId || "",
+        ambiguous: !info || (provenanceOnly && info.role !== "assistant"), provenanceOnly,
+        // A merged block has no singular native target. Freeze the ordered IDs
+        // on this exact connected node; never use a composite ID for remounts.
+        provenanceKey: provenanceOnly ? JSON.stringify(info.ids) : "", nativeIds: info?.ids || [] };
+
+    }
     const roleNodes = nodesIncludingRoot(turnScope, "[data-message-author-role]");
     if (!roleNodes.length) {
       const isCanonicalTurn = turnScope.matches?.(
@@ -2602,8 +2680,15 @@
     const candidates = nodesIncludingRoot(
       root,
       "[data-testid^='conversation-turn-'], [data-turn], [data-turn-id], [data-message-id], [data-message-author-role]"
-    );
-    return supplementalShareEntries(candidates);
+    ).filter(node => !node.matches?.("button[data-testid='pin-message-turn-action-button']"));
+    const units = nodesIncludingRoot(root, "[data-chatgpt-search-unit-key]");
+    const entries = supplementalShareEntries([...new Set([...candidates, ...units])]
+      .sort((a, b) => (a.compareDocumentPosition?.(b) & 2) ? 1 : (a.compareDocumentPosition?.(b) & 4) ? -1 : 0));
+    for (const entry of entries) {
+      if (entry.nativeIds?.some(id => entries.some(other => other !== entry &&
+          (other.nativeIds?.includes(id) || other.turnId === id)))) entry.ambiguous = true;
+    }
+    return entries;
   }
 
   function supplementalConnectedStableIdMatches(entries, turnId) {
@@ -2620,7 +2705,8 @@
     if (!routeKey) return captureFailure("conversation route is missing");
     const entries = supplementalShareProofEntries(options.nodes);
     const currentMatches = entries.filter(entry => entry.node === currentAssistantNode);
-    if (currentMatches.length !== 1 || currentMatches[0].role !== "assistant") {
+    if (currentMatches.length !== 1 || currentMatches[0].role !== "assistant" ||
+        currentMatches[0].ambiguous || currentMatches[0].provenanceOnly) {
       return captureFailure("selected assistant turn is missing or ambiguous");
     }
     const selectedEntry = currentMatches[0];
@@ -2649,7 +2735,8 @@
       interveningAssistants.unshift(Object.freeze({
         node: entry.node,
         turnId: entry.turnId,
-        fingerprint: stableTurnFingerprint(text)
+        fingerprint: stableTurnFingerprint(text),
+        provenanceKey: entry.provenanceKey || ""
       }));
     }
     if (!questionEntry) return captureFailure("selected assistant has no earlier user predecessor");
@@ -2704,7 +2791,7 @@
     } else {
       return { ok: false, stage: "revalidate", reason: "ID-less selected assistant was replaced" };
     }
-    if (!assistantEntry || assistantEntry.role !== "assistant" ||
+    if (!assistantEntry || assistantEntry.ambiguous || assistantEntry.provenanceOnly || assistantEntry.role !== "assistant" ||
         assistantEntry.turnId !== targetTurnId ||
         stableTurnFingerprint(supplementalAssistantText(assistantEntry.node)) !== proof.assistantFingerprint) {
       return { ok: false, stage: "revalidate", reason: "selected assistant changed" };
@@ -2721,7 +2808,8 @@
       const frozenEntry = proof.interveningAssistants[index];
       const currentEntry = currentInterveningAssistants[index];
       if (!frozenEntry?.node || !frozenEntry?.fingerprint ||
-          !currentEntry || currentEntry.ambiguous || currentEntry.role !== "assistant") {
+          !currentEntry || currentEntry.ambiguous || currentEntry.role !== "assistant" ||
+          (currentEntry.provenanceKey || "") !== (frozenEntry.provenanceKey || "")) {
         return { ok: false, stage: "revalidate", reason: "selected response topology changed" };
       }
       const frozenTurnId = String(frozenEntry.turnId || "").trim();
@@ -3866,7 +3954,7 @@
 
     const root = options.root?.querySelectorAll ? options.root : document;
     const entries = getVerifiedConversationTurnEntries(root);
-    const currentTurn = currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     const a2Index = entries.findIndex(entry => entry.turn === currentTurn);
     if (a2Index < 0) return synchronous;
     const q2 = [...entries.slice(0, a2Index)].reverse()
@@ -4145,7 +4233,7 @@
   }
 
   function visualizeAttemptKeyForNode(currentAssistantNode) {
-    const turn = currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || null;
+    const turn = closestConversationTurn(currentAssistantNode) || null;
     if (!turn) return "";
     const turnKey = verifiedTurnIdentity({ turn, node: currentAssistantNode }) || String(
       turn.getAttribute?.("data-turn-id") || turn.getAttribute?.("data-testid") || ""
@@ -4161,7 +4249,7 @@
       return unresolved("current node is not an assistant turn");
     }
 
-    const currentTurn = currentAssistantNode.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     if (!currentTurn) return unresolved("current assistant conversation turn was not found");
     const richAnswer = collectRichAppBlockCandidates(currentAssistantNode);
     if (!richAnswer.length) return unresolved("current assistant has no rich Visualize app block");
@@ -4276,7 +4364,7 @@
     const richAppEvidence = resolveProviderNeutralRichAppEvidence(currentAssistantNode);
     if (!richAppEvidence.ok) return unresolved(richAppEvidence.reason || "current assistant has no verified rich app runtime");
 
-    const currentTurn = currentAssistantNode.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     const entries = getVerifiedConversationTurnEntries();
     const currentMatches = entries.filter(entry => entry.turn === currentTurn);
     if (currentMatches.length !== 1) return unresolved("current assistant turn is missing or duplicated");
@@ -4374,7 +4462,7 @@
       return unresolved("current node is not an assistant turn");
     }
 
-    const currentTurn = currentAssistantNode.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     if (!currentTurn) return unresolved("current assistant conversation turn was not found");
     if (!collectRichAppBlockCandidates(currentAssistantNode).length) {
       return unresolved("current assistant has no rich app block");
@@ -4495,8 +4583,8 @@
     return url.href;
   }
 
-  function extractValidatedChatGptShareUrl(dialog) {
-    if (!dialog) return "";
+  function visibleShareUrlCandidates(dialog) {
+    if (!dialog) return [];
     const candidates = [];
     const add = value => {
       const text = String(value || "").trim();
@@ -4524,9 +4612,12 @@
       : "";
     const textMatches = dialogText.match(/https?:\/\/[^\s<>'"`]+/gi) || [];
     textMatches.forEach(add);
+    return candidates;
+  }
 
+  function extractValidatedChatGptShareUrl(dialog) {
     const validated = new Set();
-    for (const candidate of candidates) {
+    for (const candidate of visibleShareUrlCandidates(dialog)) {
       const normalized = normalizeChatGptShareUrl(candidate.replace(/[),.;!?]+$/g, ""));
       if (normalized) validated.add(normalized);
     }
@@ -4563,7 +4654,7 @@
   function conversationShareCopySignalEntries(root = document) {
     const candidates = nodesIncludingRoot(root || document, "[role='status'], [role='alert'], [aria-live]")
       .filter(node => node?.isConnected !== false)
-      .filter(node => !node?.closest?.("[data-testid^='conversation-turn-']"))
+      .filter(node => !closestConversationTurn(node))
       .filter(node => elementVisibilityDetails(node).visible);
     const entries = [];
     const seen = new Set();
@@ -4762,7 +4853,7 @@
           observer.observe(observationRoot, { childList: true, subtree: true, attributes: true, characterData: true });
         }
       } catch {}
-      timeoutTimer = schedule(() => finish({ ok: false, stage: "copy-success", reason: "copy success signal was not observed" }), timeoutMs);
+      timeoutTimer = schedule(() => finish({ ok: false, stage: "copy-success", retryReason: "copy-pending", reason: "copy success signal was not observed" }), timeoutMs);
       inspect();
     });
   }
@@ -5110,6 +5201,11 @@
     const mutationObserverClass = options.MutationObserver || globalThis.MutationObserver;
     const startedAt = nowFn();
     const deadline = startedAt + timeoutMs;
+    let sawSurface = false;
+    const timeout = () => ({
+      ok: false, stage: "share-dialog", retryReason: "surface-pending", sawSurface,
+      reason: "timed out waiting for a visible share surface state change"
+    });
     artifactDebugLog("observer-root", {
       tag: String((root?.documentElement || root)?.tagName || "document").toUpperCase(),
       role: String((root?.documentElement || root)?.getAttribute?.("role") || ""),
@@ -5153,13 +5249,15 @@
               return;
             }
           }
-          const dialogs = collapseNestedShareSurfaces(Array.from(getDialogs() || [])
+          const fresh = Array.from(getDialogs() || [])
             .map(captureShareSurfaceSnapshot)
             .filter(snapshot => snapshot.visible)
             .filter(snapshot => {
               const previous = beforeSnapshots.get(snapshot.node);
               return !previous || !previous.visible || previous.signature !== snapshot.signature;
-            })
+            });
+          if (fresh.length) sawSurface = true;
+          const dialogs = collapseNestedShareSurfaces(fresh
             .map(snapshot => ({ node: snapshot.node, kind: classifyShareSurface(snapshot.node) }))
             .filter(item => !!item.kind));
           if (dialogs.length) {
@@ -5177,7 +5275,7 @@
             return;
           }
           if (nowFn() >= deadline) {
-            finish({ ok: false, stage: "share-dialog", reason: "timed out waiting for a visible share surface state change" });
+            finish(timeout());
             return;
           }
         } catch (error) {
@@ -5197,7 +5295,7 @@
         }
       } catch {}
       timeoutTimer = schedule(() => {
-        finish({ ok: false, stage: "share-dialog", reason: "timed out waiting for a visible share surface state change" });
+        finish(timeout());
       }, timeoutMs);
       void inspect();
     });
@@ -5352,6 +5450,7 @@
               ok: false,
               kind: "unresolved",
               stage: "share-dialog",
+              retryReason: "conversation-pending",
               reason: "timed out waiting for a conversation share surface or fresh copy signal"
             });
             return;
@@ -5376,9 +5475,22 @@
         ok: false,
         kind: "unresolved",
         stage: "share-dialog",
+        retryReason: "conversation-pending",
         reason: "timed out waiting for a conversation share surface or fresh copy signal"
       }), timeout);
       void inspect();
+    });
+  }
+
+  // Only a new, explicit failure on this dialog can authorize a second
+  // Create click. A slow request, stale alert or empty URL cannot do so.
+  function createLinkFailureAlerts(dialog) {
+    return nodesIncludingRoot(dialog, "[role='alert']").filter(node => {
+      if (!elementVisibilityDetails(node).visible ||
+          node.closest?.("[data-app-block-preview='true'], [data-message-author-role], [data-chatgpt-search-unit-key]")) return false;
+      const text = String(node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+      return /^(?:failed to create (?:a |the )?(?:share )?link|(?:share )?link creation failed)[.!]?(?: (?:please )?try again[.!]?)?$/i.test(text) ||
+        /^(?:공유\s*)?링크(?:\s*생성(?:에)?\s*실패(?:했습니다|했어요)?|를\s*(?:만들지|생성하지)\s*못했습니다)[.!]?(?:\s*다시 시도해\s*주세요[.!]?)?$/.test(text);
     });
   }
 
@@ -5421,10 +5533,20 @@
           surface: activeSurface
         };
       }
+      if (options.beforeCreateErrors && activeSurface === dialog) {
+        const errors = createLinkFailureAlerts(dialog);
+        if (errors.length === 1 && !options.beforeCreateErrors.includes(errors[0])) {
+          if (visibleShareUrlCandidates(dialog).length) {
+            return { ok: false, stage: "create-link", reason: "Create failure conflicts with visible URL candidates" };
+          }
+          return { ok: false, stage: "create-link", retryReason: "create-failed", failureAlert: errors[0],
+            reason: "ChatGPT reported that link creation failed" };
+        }
+      }
       if (nowFn() >= deadline) break;
       await wait(pollMs);
     }
-    return { ok: false, stage: "share-url", reason: "timed out waiting for a validated ChatGPT share URL" };
+    return { ok: false, stage: "share-url", retryReason: "url-pending", reason: "timed out waiting for a validated ChatGPT share URL" };
   }
 
   // Updating an existing whole-conversation link is a separate state
@@ -5469,7 +5591,7 @@
       if (nowFn() >= deadline) break;
       await wait(pollMs);
     }
-    return { ok: false, stage: "share-update", reason: "a refreshed conversation share URL was not confirmed after Update link" };
+    return { ok: false, stage: "share-update", retryReason: "update-pending", reason: "a refreshed conversation share URL was not confirmed after Update link" };
   }
 
   function validateShareContextBoundary(
@@ -5496,6 +5618,47 @@
         stage,
         reason: error?.message || "hydrated Visualize context validation failed"
       };
+    }
+  }
+
+  // One budget per Save, shared by discovery, opening and link acquisition.
+  // Consent, clipboard access and note dispatch are outside the retry loop.
+  function createShareRetryBudget(button, wait = sleep) {
+    let used = 0;
+    return async () => {
+      if (used >= SHARE_RETRY_DELAYS_MS.length) return false;
+      const delay = SHARE_RETRY_DELAYS_MS[used++];
+      if (button?.dataset?.gpt2obsBusy === "true") {
+        button.textContent = `${t("retryShare")} ${used}/${SHARE_RETRY_DELAYS_MS.length}…`;
+      }
+      await wait(delay);
+      return true;
+    };
+  }
+
+  async function waitForShareStep(options, observe, prepareRetry) {
+    if (!options.retryShare) return observe(options);
+    // A trusted dismissal while the page is unresponsive must not reopen it.
+    let interrupted = false;
+    const interrupt = event => { if (event.isTrusted) interrupted = true; };
+    const root = options.root || document;
+    root.addEventListener?.("pointerdown", interrupt, true);
+    root.addEventListener?.("keydown", interrupt, true);
+    try {
+      let result = await observe(options);
+      while (result?.ok === false && result.retryReason && !interrupted && await options.retryShare()) {
+        if (interrupted) break;
+        const status = await prepareRetry(result, () => interrupted);
+        if (!status.ok) return { ...status, retryBlocked: true };
+        result = await observe({
+          ...options,
+          timeoutMs: Math.min(options.timeoutMs || SHARE_RETRY_WAIT_MS, SHARE_RETRY_WAIT_MS)
+        });
+      }
+      return result;
+    } finally {
+      root.removeEventListener?.("pointerdown", interrupt, true);
+      root.removeEventListener?.("keydown", interrupt, true);
     }
   }
 
@@ -5591,15 +5754,27 @@
         if (copyClicked) {
           let signalResult = null;
           try {
-            signalResult = await waitForSuccess(activeSurface, copyButton, {
+            signalResult = await waitForShareStep({
               ...options,
               beforeState,
               timeoutMs: Number.isFinite(options.copySuccessTimeoutMs)
                 ? options.copySuccessTimeoutMs
                 : options.timeoutMs
+            }, attempt => waitForSuccess(activeSurface, copyButton, attempt), async () => {
+              // Copied may replace the last Copy control during backoff.
+              // Compare against the original pre-click signal snapshot first.
+              // The full surface proof still runs before a read or manual UI.
+              if (copySuccessEntries(activeSurface, copyButton).length) {
+                return options.runtimeGuard?.check
+                  ? checkRuntimeGuard(options.runtimeGuard, "share-copy-retry")
+                  : { ok: true };
+              }
+              return checkRuntime("share-copy-retry");
             });
-          } catch {}
-          if (signalResult?.ok === false && signalResult?.stage === "share-dialog") {
+          } catch {
+            return { ok: false, stage: "copy-success", reason: "could not confirm the Copy link result" };
+          }
+          if (signalResult?.ok === false && (signalResult.retryBlocked || signalResult.stage === "share-dialog")) {
             return signalResult;
           }
           copySignalObserved = signalResult?.ok === true;
@@ -5750,6 +5925,7 @@
 
   async function createOrReuseVisualizeShareLink(currentAssistantNode, options = {}) {
     const root = options.root || document;
+    const route = conversationRouteKey();
     const shareKind = options.shareKind === "conversation" ? "conversation" : "response";
     const getDialogs = options.getDialogs || (() => getShareSurfaceCandidates(root));
     const waitForDialog = options.waitForRelevantShareDialog || waitForRelevantShareDialog;
@@ -5826,7 +6002,7 @@
       }
       triggerResolution = liveResolution;
     }
-    artifactDebugLog("selected-share-trigger", { selected: true, kind: shareKind, trigger: shareElementDiagnostic(shareButton, currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || currentAssistantNode) });
+    artifactDebugLog("selected-share-trigger", { selected: true, kind: shareKind, trigger: shareElementDiagnostic(shareButton, closestConversationTurn(currentAssistantNode) || currentAssistantNode) });
     const beforeDialogs = captureShareSurfaceSnapshots(getDialogs() || []);
     const beforeCopySignals = shareKind === "conversation"
       ? captureConversationShareCopySignals(root)
@@ -5840,7 +6016,7 @@
     if (!beforeShareClickContext.ok) {
       return fail(beforeShareClickContext.stage, beforeShareClickContext.reason);
     }
-    const triggerBeforeClick = shareElementDiagnostic(shareButton, currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || currentAssistantNode);
+    const triggerBeforeClick = shareElementDiagnostic(shareButton, closestConversationTurn(currentAssistantNode) || currentAssistantNode);
     try {
       shareButton.click();
       if (shareKind === "conversation") conversationShareActionOccurred = true;
@@ -5849,9 +6025,28 @@
     }
     artifactDebugLog("trigger-click-dispatched", {
       before: triggerBeforeClick,
-      after: shareElementDiagnostic(shareButton, currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || currentAssistantNode)
+      after: shareElementDiagnostic(shareButton, closestConversationTurn(currentAssistantNode) || currentAssistantNode)
     });
 
+    const checkRetry = async (phase, surface = null) => {
+      if (runtimeGuard?.check) {
+        const status = await checkRuntimeGuard(runtimeGuard, phase);
+        if (!status?.ok) return { ok: false, stage: "runtime", reason: status?.error || "runtime unavailable" };
+      }
+      if (!isCurrentGeneration() || runtimeGuard?.isAborted?.() || !route || conversationRouteKey() !== route ||
+          currentAssistantNode?.isConnected === false || shareButton.isConnected === false) {
+        return { ok: false, stage: "preflight", reason: "Share target changed before retry" };
+      }
+      const current = resolveVisualizeShareTriggerPlan(currentAssistantNode, { root });
+      if ((current.status !== "found" || current.kind !== shareKind || current.control !== shareButton) &&
+          !(surface && shareKind === "response" && isModalDisabledApprovedResponseShareControl(currentAssistantNode, shareButton))) {
+        return { ok: false, stage: "share-button", reason: "approved Share control changed before retry" };
+      }
+      return validateShareContextBoundary(options, phase, "preflight", { shareKind, shareSurface: surface });
+    };
+    const waitOptions = { ...options, root, runtimeGuard, getDialogs };
+    const canRepeatResponseAction = shareKind === "response" && options.shareTrigger === shareButton &&
+      typeof options.findShareButton !== "function" && typeof options.validateShareContext === "function";
     let dialogResult;
     if (shareKind === "conversation") {
       let waitForConversationOutcome = options.waitForConversationShareOutcome || waitForConversationShareOutcome;
@@ -5871,21 +6066,28 @@
           };
         };
       }
-      dialogResult = await waitForConversationOutcome({
-        ...options,
-        root,
-        runtimeGuard,
-        getDialogs,
-        beforeSurfaces: beforeDialogs,
-        beforeCopySignals
-      });
+      // The header can instantly copy a link. Only observe the original action.
+      dialogResult = await waitForShareStep(waitOptions,
+        attempt => waitForConversationOutcome({ ...attempt, beforeSurfaces: beforeDialogs, beforeCopySignals }),
+        () => checkRetry("conversation-share-retry"));
     } else {
-      dialogResult = await waitForDialog(beforeDialogs, {
-        ...options,
-        root,
-        runtimeGuard,
-        getDialogs
-      });
+      let mayReopen = canRepeatResponseAction;
+      dialogResult = await waitForShareStep(waitOptions, attempt => waitForDialog(beforeDialogs, attempt),
+        async (previous, interrupted) => {
+          const status = await checkRetry("share-button");
+          if (!status.ok) return status;
+          // Keep the first baseline. A delayed modal must be consumed rather
+          // than toggled closed or treated as an unrelated pre-existing one.
+          if (previous.sawSurface || shareButton.getAttribute?.("data-state") === "open" ||
+              shareButton.getAttribute?.("aria-expanded") === "true" ||
+              Array.from(getDialogs() || []).some(node => shareSurfaceVisibilityDetails(node).visible &&
+                shareSurfaceChangedSinceBaseline(node, beforeDialogs))) mayReopen = false;
+          if (mayReopen && !interrupted() && previous.retryReason === "surface-pending") {
+            if (!isVisibleEnabledControl(shareButton)) return { ok: false, stage: "share-button", reason: "Share button became unavailable" };
+            shareButton.click();
+          }
+          return { ok: true };
+        });
     }
     if (!dialogResult?.ok) {
       return fail(dialogResult?.stage || "share-dialog", dialogResult?.reason || "share dialog was not found", dialogResult || {});
@@ -5935,12 +6137,8 @@
       } catch (error) {
         return fail("share-menu", error?.message || String(error));
       }
-      const finalResult = await waitForDialog(beforeFinalSurfaces, {
-        ...options,
-        root,
-        runtimeGuard,
-        getDialogs
-      });
+      const finalResult = await waitForShareStep(waitOptions,
+        attempt => waitForDialog(beforeFinalSurfaces, attempt), () => checkRetry("share-menu-retry"));
       if (!finalResult?.ok) {
         return fail(finalResult?.stage || "share-dialog", finalResult?.reason || "final share surface was not found", finalResult || {});
       }
@@ -6015,13 +6213,9 @@
       }
       let updatedResult;
       try {
-        updatedResult = await waitForUpdatedUrl(dialog, previousUrl, {
-          ...options,
-          root,
-          runtimeGuard,
-          getDialogs,
-          beforeSignature: beforeUpdateSignature
-        });
+        updatedResult = await waitForShareStep(waitOptions,
+          attempt => waitForUpdatedUrl(dialog, previousUrl, { ...attempt, beforeSignature: beforeUpdateSignature }),
+          () => checkRetry("share-update-retry", dialog));
       } catch (error) {
         return fail("share-update", error?.message || "updated conversation share URL could not be confirmed");
       }
@@ -6060,6 +6254,7 @@
         if (!beforeCreateClickContext.ok) {
           return fail(beforeCreateClickContext.stage, beforeCreateClickContext.reason);
         }
+        let beforeCreateErrors = createLinkFailureAlerts(dialog);
         try {
           createButton.click();
         } catch (error) {
@@ -6068,7 +6263,39 @@
         artifactDebugLog("create-link-clicked", { control: shareElementDiagnostic(createButton), clickCount: 1 });
         shareSource = "created";
         shareCreatedThisAttempt = true;
-        const urlResult = await waitForUrl(dialog, { ...options, runtimeGuard, getDialogs });
+        let urlResult;
+        try {
+          urlResult = await waitForShareStep(waitOptions,
+            attempt => waitForUrl(dialog, { ...attempt, beforeCreateErrors }),
+            async (previous, interrupted) => {
+              const status = await checkRetry("create-link-result", dialog);
+              if (!status.ok) return status;
+              if (previous.retryReason !== "create-failed") return { ok: true };
+              const fresh = reacquireFreshFinalShareSurface(dialog, {
+                getDialogs, beforeSurfaces: finalSurfaceBaselineSnapshots
+              });
+              if (!fresh.ok || fresh.surface !== dialog) {
+                return { ok: false, stage: "share-dialog", reason: "Share dialog changed before Create retry" };
+              }
+              // A valid result can arrive during backoff. Never generate a
+              // second link when the first one might still be in progress.
+              const controls = nodesIncludingRoot(dialog, "button, [role='button'], [role='menuitem']");
+              if (extractValidatedChatGptShareUrl(dialog) || controls.some(isCopyShareLinkControl)) return { ok: true };
+              const errors = createLinkFailureAlerts(dialog);
+              const creates = controls.filter(node => shareDialogControlScore(node, "create") >= 0);
+              if (interrupted() || !canRepeatResponseAction || visibleShareUrlCandidates(dialog).length || errors.length !== 1 ||
+                  errors[0] !== previous.failureAlert || creates.length !== 1 || creates[0] !== createButton ||
+                  controls.some(isUpdateShareLinkControl) || createButton.closest?.("[aria-busy='true']")) {
+                return { ok: false, stage: "create-link", reason: "Create retry was cancelled or could not be verified" };
+              }
+              beforeCreateErrors = errors;
+              createButton.click();
+              return { ok: true };
+            });
+        } catch {
+          return fail("share-url", "could not confirm the Create link result");
+        }
+        if (urlResult?.retryBlocked || urlResult?.stage === "create-link") return fail(urlResult.stage, urlResult.reason);
         if (urlResult?.surface) dialog = urlResult.surface;
         if (urlResult?.stage === "runtime") {
           return fail(urlResult.stage, urlResult.reason || "share flow was aborted", urlResult);
@@ -6374,7 +6601,7 @@
       return unresolved("current node is not an assistant turn");
     }
 
-    const currentTurn = currentAssistantNode.closest?.("[data-testid^='conversation-turn-']") || null;
+    const currentTurn = closestConversationTurn(currentAssistantNode) || null;
     if (!currentTurn) return unresolved("current assistant conversation turn was not found");
     const currentMatches = getVerifiedConversationTurnEntries().filter(entry => entry.turn === currentTurn);
     if (currentMatches.length !== 1) {
@@ -6911,7 +7138,7 @@
         };
       }
     } catch {}
-    const turn = node.closest?.("[data-testid^='conversation-turn-']") || null;
+    const turn = closestConversationTurn(node) || null;
     const parent = node.parentElement || null;
     return {
       tag: String(node.tagName || "").toUpperCase(),
@@ -6993,7 +7220,60 @@
     return score;
   }
 
-  function isResponseActionToolbarControl(node, turnRoot) {
+  function responseActionScope(node) {
+    const unitSelector = "[data-chatgpt-search-unit-key]";
+    const ambiguous = { ambiguous: true };
+    if (!node?.matches?.(unitSelector)) {
+      const root = closestConversationTurn(node) || node;
+      return root?.matches?.(unitSelector) || root?.querySelector?.(unitSelector) ? ambiguous : { root };
+    }
+    const info = searchUnitInfo(node);
+    if (info?.role !== "assistant") return ambiguous;
+    const directToolbars = parent => Array.from(parent.children || [])
+      .filter(child => child.classList?.contains("turn-action-controls"));
+    const transcript = node.closest("[data-turn-transcript]");
+    let group = node.closest("[data-talvt-turn-state]");
+    if (transcript || group) {
+      // Wrappers inside a transcript vary in depth. The answer
+      // toolbar belongs to its enclosing turn, never to the nested prompt.
+      if (!group || transcript?.parentElement !== group ||
+          group.getAttribute("data-talvt-turn-state") !== "complete" ||
+          group.querySelectorAll("[data-turn-transcript]").length !== 1 ||
+          group.querySelector("[data-talvt-turn-state], [data-message-author-role]")) return ambiguous;
+      const key = node.getAttribute("data-chatgpt-search-unit-key").replace(/:\d+:assistant$/, "");
+      for (const attr of ["data-turn-key", "data-content-search-turn-key"]) {
+        const owner = node.closest(`[${attr}]`);
+        if (owner && (!owner.contains(group) || owner.getAttribute(attr) !== key)) return ambiguous;
+      }
+    } else {
+      // Older, unmarked search units have only a shallow sibling boundary.
+      for (let parent = node.parentElement, depth = 0; parent && depth < 4; parent = parent.parentElement, depth++) {
+        if (directToolbars(parent).length) { group = parent; break; }
+      }
+    }
+    if (!group) return {};
+    const units = Array.from(group.querySelectorAll(unitSelector));
+    if (units.some(unit => !searchUnitInfo(unit) || (transcript && !transcript.contains(unit)))) return ambiguous;
+    const answers = units.filter(unit => roleAttrForNode(unit) === "assistant");
+    const toolbars = directToolbars(group);
+    if (answers.length !== 1 || answers[0] !== node || toolbars.length > 1) return ambiguous;
+    const toolbar = toolbars[0];
+    if (!toolbar) return {};
+    if (toolbar.contains(node) || toolbar.querySelector(unitSelector)) return ambiguous;
+    if (transcript) {
+      const pins = toolbar.querySelectorAll("[data-testid='pin-message-turn-action-button'][data-message-id]");
+      if (pins.length > 1 || (pins.length && pins[0].getAttribute("data-message-id") !== info.messageId)) return ambiguous;
+    }
+    return { root: toolbar, toolbar };
+  }
+
+  function isResponseActionToolbarControl(node, { root: turnRoot, toolbar }) {
+    const testId = node.getAttribute?.("data-testid");
+    if (node.closest?.('[data-app-block-preview="true"]') || node.hasAttribute?.("data-chat-share-button") ||
+        testId === "share-chat-button") return false;
+    const labels = [testId, node.getAttribute?.("aria-label"), node.getAttribute?.("title"), controlLabel(node)];
+    if (labels.some(label => /share[\s_-]*prompt|prompt[\s_-]*share|프롬프트\s*공유|공유\s*프롬프트/i.test(label || ""))) return false;
+    if (toolbar) return node.closest(".turn-action-controls") === toolbar;
     let ancestor = node?.parentElement || null;
     for (let depth = 0; depth < 7 && ancestor; depth++, ancestor = ancestor.parentElement) {
       if (ancestor === turnRoot?.parentElement) break;
@@ -7012,7 +7292,11 @@
   }
 
   function resolveResponseShareTrigger(currentAssistantNode) {
-    const root = currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || currentAssistantNode;
+    const scope = responseActionScope(currentAssistantNode);
+    if (scope.ambiguous) {
+      return { status: "ambiguous", control: null, candidateCount: 0, reason: "response toolbar ownership is ambiguous" };
+    }
+    const { root } = scope;
     if (!root?.querySelectorAll) {
       return {
         status: "missing",
@@ -7023,7 +7307,7 @@
     }
     const controls = nodesIncludingRoot(root, "button, [role='button']")
       .filter(node => !node.classList?.contains("gpt2obs-btn"))
-      .filter(node => isResponseActionToolbarControl(node, root));
+      .filter(node => isResponseActionToolbarControl(node, scope));
     const scored = controls
       .map((node, index) => ({ node, index, score: responseShareControlScore(node) }))
       .filter(item => item.score >= 0)
@@ -7040,12 +7324,12 @@
         reason: "current assistant response share button was not found"
       };
     }
-    if (scored.length > 1 && scored[0].score === scored[1].score) {
+    if (scored.length > 1 && (scope.toolbar || scored[0].score === scored[1].score)) {
       return {
         status: "ambiguous",
         control: null,
         candidateCount: scored.length,
-        reason: "multiple current assistant response share buttons were equally eligible",
+        reason: "multiple current assistant response share buttons were eligible",
         candidates: scored.map(item => item.node)
       };
     }
@@ -7059,11 +7343,12 @@
   }
 
   function isModalDisabledApprovedResponseShareControl(currentAssistantNode, approvedControl) {
-    const root = currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']") || currentAssistantNode;
+    const scope = responseActionScope(currentAssistantNode);
+    const { root } = scope;
     if (!root?.querySelectorAll || !approvedControl || approvedControl.isConnected === false) return false;
     if (!isControlDisabled(approvedControl) || approvedControl.hidden === true) return false;
     if (/^true$/i.test(String(approvedControl.getAttribute?.("aria-hidden") || ""))) return false;
-    if (!root.contains?.(approvedControl) || !isResponseActionToolbarControl(approvedControl, root)) return false;
+    if (!root.contains?.(approvedControl) || !isResponseActionToolbarControl(approvedControl, scope)) return false;
     if (!elementVisibilityDetails(approvedControl).visible) return false;
 
     const tagName = String(approvedControl.tagName || "").toLowerCase();
@@ -7083,7 +7368,7 @@
       .filter(node => node?.isConnected !== false && isControlDisabled(node) && node.hidden !== true)
       .filter(node => !/^true$/i.test(String(node.getAttribute?.("aria-hidden") || "")))
       .filter(node => !node.classList?.contains("gpt2obs-btn"))
-      .filter(node => root.contains?.(node) && isResponseActionToolbarControl(node, root))
+      .filter(node => root.contains?.(node) && isResponseActionToolbarControl(node, scope))
       .filter(node => elementVisibilityDetails(node).visible)
       .filter(node => {
         const candidateTag = String(node.tagName || "").toLowerCase();
@@ -7108,7 +7393,7 @@
   function resolveConversationShareTrigger(root = document) {
     const candidates = nodesIncludingRoot(root, "[data-testid='share-chat-button']")
       .filter(node => node?.isConnected !== false)
-      .filter(node => !node?.closest?.("[data-testid^='conversation-turn-']"))
+      .filter(node => !closestConversationTurn(node))
       .filter(node => String(node?.getAttribute?.("data-testid") || "") !== "share-prompt-link-turn-action-button")
       .filter(node => !node?.closest?.('[data-app-block-preview="true"]'))
       .filter(node => {
@@ -7211,6 +7496,7 @@
     const requestShareConsentFn = options.requestShareConsentFn || requestVisualizeShareConsent;
     const requestClipboardReadPermissionFn = options.requestClipboardReadPermissionFn || requestClipboardReadPermission;
     const createSupplementalShareLinkFn = options.createSupplementalShareLinkFn || createOrReuseChatGptShareLink;
+    const retryShare = createShareRetryBudget(options.saveButton, options.shareOptions?.waitForShareRetry);
     let approvedPlan = null;
     let consentBoundaryFailure = null;
     let shareState = {
@@ -7295,6 +7581,12 @@
     const initialBoundary = await checkRuntimeAndProof("supplemental-share-initial");
     if (!initialBoundary.ok) return fail(initialBoundary.stage, initialBoundary.reason);
     approvedPlan = resolveCurrentPlan();
+    while (approvedPlan.status === "unavailable" && approvedPlan.response?.status === "missing" &&
+           approvedPlan.conversation?.status === "missing" && await retryShare()) {
+      const boundary = await checkRuntimeAndProof("supplemental-share-retry");
+      if (!boundary.ok) return fail(boundary.stage, boundary.reason);
+      approvedPlan = resolveCurrentPlan();
+    }
     if (approvedPlan.status !== "found" || !approvedPlan.control ||
         (approvedPlan.kind !== "response" && approvedPlan.kind !== "conversation")) {
       shareState.shareKind = approvedPlan.kind === "conversation" ? "conversation" : "response";
@@ -7417,6 +7709,7 @@
     try {
       shareResult = await createSupplementalShareLinkFn(liveAssistantNode, {
         ...(options.shareOptions || {}),
+        retryShare,
         runtimeGuard,
         root,
         shareKind: approvedPlan.kind,
@@ -7452,6 +7745,327 @@
       return fail("share-url", "validated Share metadata could not be assembled", shareResult);
     }
     return { ok: true, supplementalShare, shareState: { ...shareState } };
+  }
+
+  // Diagram Design owns one interactive request in the source tab. The
+  // destination reconstructs its Q&A from the inherited, verified turn.
+  function diagramSettingsSnapshot() {
+    return JSON.stringify([settings.vaultPath, settings.vaultName, settings.folderPath, settings.htmlSaveDir,
+      settings.uiLanguage, settings.prefixDate, settings.includeTime, settings.bodyTitle, settings.keepQM]);
+  }
+
+  async function diagramDestination() {
+    let timer;
+    try {
+      await Promise.race([diagramSettingsReady, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("native-preflight")), 5000);
+      })]);
+    } finally { clearTimeout(timer); }
+    if (!settings.vaultPath?.trim()) throw new Error("native-preflight");
+    return diagramSettingsSnapshot();
+  }
+
+  function diagramQuestion(node) {
+    const turns = getAllMessageNodes();
+    const index = turns.indexOf(node);
+    const question = findPreviousMessageByRole(turns, index, "user")?.node;
+    const text = questionNodeToPlainText(question);
+    if (!question || !text) throw new Error("note-proof");
+    return { question, text };
+  }
+
+  function diagramAnswer(node) {
+    // No silent partial capture of a source app or generated file.
+    if (collectRichArtifactCandidatesForStoredNote(node).length || collectFileLikeLinks(node).length ||
+        collectArtifactFileRows(node, FILE_DELIVERABLE_EXTENSIONS).length) throw new Error("source-artifact");
+    const answer = assistantNodeToMarkdown(node);
+    if (!answer) throw new Error("note-proof");
+    return answer;
+  }
+
+  function diagramResponsePlan(node) {
+    const response = resolveResponseShareTrigger(node);
+    return {
+      status: response.status === "missing" ? "unavailable" : response.status,
+      control: response.control, kind: "response", response, conversation: { status: "missing" }
+    };
+  }
+
+  function createDiagramRuntimeGuard() {
+    return createRuntimeGuard({
+      ping: phase => pingExtensionRuntime(phase, { timeoutMs: DIAGRAM_RUNTIME_PING_TIMEOUT_MS })
+    });
+  }
+
+  function diagramConnectionError(failure) {
+    const kind = failure?.runtimeFailureKind;
+    const error = new Error(kind === "runtime-ping-timeout" ? "runtime-timeout" :
+      kind === "runtime-version-mismatch" ? "runtime-version" : "runtime");
+    const phase = failure?.phase || "";
+    if (/^share-(copy|clipboard|manual)/.test(phase)) error.diagramStage = "copy";
+    else if (/^(share-dialog|share-url|create-link)/.test(phase)) error.diagramStage = "preview";
+    else if (/^(supplemental-share|share-button)/.test(phase)) error.diagramStage = "share";
+    return error;
+  }
+
+  async function prepareDiagramNote({ node, button, sourceUrl, verify, fingerprint }) {
+    const snapshot = await diagramDestination();
+    const project = isProjectConversationUrl(sourceUrl);
+    if (!project && !new URL(sourceUrl).pathname.startsWith("/c/")) throw new Error("source");
+    const { question, text } = diagramQuestion(node);
+    diagramAnswer(node);
+    const proof = project ? null : captureSupplementalShareTargetProof(node).proof;
+    if (!project && proof?.questionNode !== question) throw new Error("note-proof");
+    const runtimeGuard = createDiagramRuntimeGuard();
+    const context = {};
+    const destination = { vaultPath: settings.vaultPath, htmlSaveDir: settings.htmlSaveDir,
+      filePath: buildFilePath(makeTitle(text) + " - Diagram Design") };
+    const note = { project, shareUrl: "", changed: false, questionHash: await fingerprint(text),
+      settingsHash: await fingerprint(snapshot) };
+    const check = () => {
+      verify();
+      const current = diagramQuestion(node);
+      if (!runtimeGuard.checkSync("diagram-source").ok) throw diagramConnectionError(runtimeGuard.getFailure());
+      if (!isCurrentGeneration() ||
+          current.question !== question || current.text !== text || diagramSettingsSnapshot() !== snapshot) {
+        throw new Error("note-proof");
+      }
+      if (proof) {
+        const live = revalidateSupplementalShareTargetProof(proof);
+        if (!live.ok || live.assistantNode !== node || live.questionNode !== question) throw new Error("note-proof");
+        if (context.shareControl && resolveResponseShareTrigger(node).control !== context.shareControl &&
+            !isModalDisabledApprovedResponseShareControl(node, context.shareControl)) throw new Error("share-button");
+      }
+    };
+    check();
+    if (project) {
+      const native = await pingNativeHelper("diagram-project", { runtimeGuard, diagram: destination });
+      if (runtimeGuard.isAborted()) throw diagramConnectionError(runtimeGuard.getFailure());
+      if (!native.ok) throw new Error("native-preflight");
+      check();
+      const consent = await requestVisualizeShareConsent({ consentMode: "diagram-project", requestPermission: () => false });
+      if (!consent.approved) return null;
+    } else {
+      const result = await acquireSupplementalShareLink({
+        currentAssistantNode: node, proof, runtimeGuard, requiresNativeSave: true, saveButton: button,
+        attemptContext: context,
+        nativePreflightFn: phase => pingNativeHelper(phase, { runtimeGuard, diagram: destination }),
+        requestShareConsentFn: ({ requestPermission }) => requestVisualizeShareConsent({ requestPermission, consentMode: "diagram" }),
+        resolveSharePlanFn: live => {
+          if (live !== node || !isCurrentGeneration() || diagramSettingsSnapshot() !== snapshot ||
+              location.href !== sourceUrl) return { status: "blocked" };
+          verify();
+          return diagramResponsePlan(node);
+        }
+      });
+      note.changed = !!(result.shareState?.shareCreatedThisAttempt || result.shareState?.shareUpdatedThisAttempt);
+      if (runtimeGuard.isAborted() || result.stage === "runtime") {
+        const error = diagramConnectionError(runtimeGuard.getFailure());
+        error.shareChanged = note.changed || !!context.shareControl;
+        throw error;
+      }
+      if (result.stage === "share-confirm") return null;
+      if (!result.ok || result.supplementalShare?.shareScope !== "response") {
+        const reason = ["native-preflight", "share-button"].includes(result.stage) ? result.stage : "share-url";
+        throw Object.assign(new Error(reason), { shareChanged: note.changed });
+      }
+      note.shareUrl = result.supplementalShare.chatGptShareUrl;
+    }
+    return { note, check };
+  }
+
+  function diagramCard(answer) {
+    if (!answer || !answer.isConnected) return null;
+    const group = answer.closest("[data-talvt-turn-state]");
+    if (group && group.getAttribute("data-talvt-turn-state") !== "complete") return null;
+    const rows = collectArtifactFileRows(answer, FILE_DELIVERABLE_EXTENSIONS);
+    if (rows.length > 1 || collectRichArtifactCandidatesForStoredNote(answer).length) throw new Error("artifact");
+    const item = rows[0];
+    if (!item || !/\.html?$/i.test(item.name) || !isVisibleEnabledControl(item.openButton) ||
+        !isVisibleEnabledControl(item.downloadButton) || item.openButton === item.downloadButton ||
+        !isExactDownloadControl(item.downloadButton) || item.openButton.getAttribute("aria-busy") === "true") return null;
+    const downloads = Array.from(item.row.querySelectorAll("button, [role='button']")).filter(isExactDownloadControl);
+    if (downloads.length !== 1 || downloads[0] !== item.downloadButton ||
+        collectFileLikeLinks(answer).some(link => link.name !== item.name)) throw new Error("artifact");
+    return item;
+  }
+
+  function sameDiagramCard(a, b) {
+    return a && b && a.row === b.row && a.name === b.name && a.openButton === b.openButton &&
+      a.downloadButton === b.downloadButton;
+  }
+
+  async function waitForDiagramCard(getResult, isGenerating) {
+    const expires = Date.now() + 30 * 60 * 1000;
+    let previous, idleSince, renderingSince;
+    do {
+      const generating = isGenerating();
+      let answer;
+      try {
+        answer = getResult(generating);
+        renderingSince = null;
+      } catch (error) {
+        // A completed turn can restore its earlier Markdown and math in
+        // stages. Wait only before the watch, never during a download/write.
+        if (error.message !== "diagram-rendering") throw error;
+        renderingSince ??= Date.now();
+        if (Date.now() - renderingSince > 8000) throw new Error("note-proof");
+        previous = null;
+        await sleep(500);
+        continue;
+      }
+      const group = answer?.closest("[data-talvt-turn-state]");
+      if (generating || !answer || (group && group.getAttribute("data-talvt-turn-state") !== "complete")) {
+        idleSince = previous = null;
+      } else {
+        const card = diagramCard(answer);
+        if (sameDiagramCard(previous, card)) return { answer, card };
+        previous = card;
+        idleSince ??= Date.now();
+        if (Date.now() - idleSince > 15000) throw new Error("artifact");
+      }
+      await sleep(1000);
+    } while (Date.now() < expires);
+    throw new Error("timeout");
+  }
+
+  async function prepareExistingDiagram({ sourceUrl, selected, answer, messageId, shareUrl, language, fingerprint, verify }) {
+    const card = diagramCard(answer);
+    if (!card) throw new Error("artifact");
+    const snapshot = await diagramDestination();
+    const { text } = diagramQuestion(selected);
+    const job = { sourceUrl, messageId, language, note: {
+      shareUrl, project: false, changed: false, questionHash: await fingerprint(text), settingsHash: await fingerprint(snapshot)
+    } };
+    const save = await captureDiagramNote({ job, selected, fingerprint });
+    const validate = () => {
+      verify();
+      save.check();
+      if (!sameDiagramCard(card, diagramCard(answer))) throw new Error("artifact");
+    };
+    validate();
+    const runtimeGuard = createDiagramRuntimeGuard();
+    const native = await pingNativeHelper("diagram-existing", { runtimeGuard, diagram: {
+      vaultPath: settings.vaultPath, htmlSaveDir: settings.htmlSaveDir,
+      filePath: buildFilePath(makeTitle(text) + " - Diagram Design")
+    } });
+    if (runtimeGuard.isAborted()) throw diagramConnectionError(runtimeGuard.getFailure());
+    if (!native.ok) throw new Error("native-preflight");
+    validate();
+    const consent = await requestVisualizeShareConsent({
+      consentMode: "diagram-existing", requestPermission: () => false
+    });
+    if (!consent.approved) return null;
+    validate();
+    return (getResult, generating, stage) => save((...args) => {
+      if (!sameDiagramCard(card, diagramCard(answer))) throw new Error("artifact");
+      return getResult(...args);
+    }, generating, stage);
+  }
+
+  async function captureDiagramNote({ job, selected, fingerprint }) {
+    const snapshot = await diagramDestination();
+    const { question, text } = diagramQuestion(selected);
+    const originalAnswer = diagramAnswer(selected);
+    const formulas = selected.querySelectorAll("math").length;
+    const originalTurns = getAllMessageNodes();
+    const originalPair = originalTurns.slice(originalTurns.indexOf(question), originalTurns.indexOf(selected)+1)
+      .map(node => ({ node, id: messageIdForNode(node), role: getMessageRole(node),
+        intervening: node !== question && node !== selected ? assistantNodeToMarkdown(node) : null }));
+    const selectedId = messageIdForNode(selected);
+    if (originalPair.length < 2 || (job.messageId && job.messageId !== selectedId)) throw new Error("note-proof");
+    const { project, shareUrl, settingsHash, questionHash } = job.note;
+    if (await fingerprint(snapshot) !== settingsHash || await fingerprint(text) !== questionHash ||
+        project !== isProjectConversationUrl(job.sourceUrl)) throw new Error("note-proof");
+    const runtimeGuard = createDiagramRuntimeGuard();
+    const safeText = value => value.replace(/%%GPT_OBSIDIAN_(?:ATTACHMENTS|DETAILED_MARKDOWN)%%/g, marker =>
+      marker.replace(/%/g, "&#37;"));
+    const title = makeTitle(safeText(text)) + " - Diagram Design";
+    const destination = { vaultName: settings.vaultName, vaultPath: settings.vaultPath, htmlSaveDir: settings.htmlSaveDir,
+      filePath: buildFilePath(title) };
+    const content = buildHtmlLearningMarkdown({
+      title, questionText: safeText(text), answerText: safeText(originalAnswer), url: job.sourceUrl,
+      attachmentMarker: "%%GPT_OBSIDIAN_ATTACHMENTS%%",
+      supplementalShare: project ? null : supplementalShareMetadata({ shareUrl, shareScope: "response" })
+    });
+    const check = (confirmed = false) => {
+      if (!isCurrentGeneration() || !runtimeGuard.checkSync("diagram-note").ok) throw new Error("runtime");
+      if (diagramSettingsSnapshot() !== snapshot) throw new Error("note-settings");
+      // The inherited transcript may be mounted again after a long generation.
+      // Only the already confirmed request can use a replacement. Compare the
+      // exact native IDs, role order and complete original Markdown (including
+      // citation destinations). A text match alone never establishes identity.
+      const all = getAllMessageNodes();
+      const matches = all.filter(n => messageIdForNode(n) === selectedId);
+      const active = confirmed && selectedId ? matches[0] : selected;
+      if (!active && confirmed && !matches.length) throw new Error("diagram-rendering");
+      const end = all.indexOf(active);
+      const first = end - originalPair.length + 1;
+      if (first < 0 || (selectedId && matches.length !== 1)) throw new Error("note-proof");
+      for (const [offset, frozen] of originalPair.entries()) {
+        const node = all[first + offset];
+        const sameNode = frozen.node === node;
+        if (!node?.isConnected || getMessageRole(node) !== frozen.role || messageIdForNode(node) !== frozen.id ||
+            (frozen.id && all.filter(n => messageIdForNode(n) === frozen.id).length !== 1) ||
+            (frozen.intervening !== null && assistantNodeToMarkdown(node) !== frozen.intervening) ||
+            (!sameNode && (!confirmed || frozen.node.isConnected ||
+              !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(frozen.id)))) throw new Error("note-proof");
+      }
+      if (questionNodeToPlainText(all[first]) !== text) throw new Error("note-proof");
+      const liveAnswer = diagramAnswer(active);
+      if (liveAnswer !== originalAnswer) {
+        if (confirmed && (active.querySelectorAll("math").length < formulas ||
+            (active !== selected && liveAnswer.length < originalAnswer.length))) {
+          throw new Error("diagram-rendering");
+        }
+        throw new Error("note-proof");
+      }
+      return active;
+    };
+    check();
+    const saveResult = async (getResult, isGenerating, stage) => {
+      const current = (generating = false) => getResult(generating, generating ? null : check(true));
+      const { answer, card } = await waitForDiagramCard(current, isGenerating);
+      const requireCard = () => {
+        if (current() !== answer || isGenerating() || !sameDiagramCard(diagramCard(answer), card)) throw new Error("artifact");
+      };
+      stage("download");
+      const watch = await beginHtmlDownloadWatch([card.name], true);
+      if (!watch?.ok || !watch.watchId) throw new Error("download");
+      let result;
+      try {
+        requireCard();
+        card.downloadButton.click();
+        result = await awaitWithRuntimeGuard(awaitHtmlDownloadWatch(watch.watchId), runtimeGuard, "diagram-download");
+      } finally {
+        if (!result?.ok) await cancelHtmlDownloadWatch(watch.watchId);
+      }
+      const file = result?.download;
+      if (!result?.ok || !Number.isInteger(file?.id) || file.id < 0 || !file.sourcePath ||
+          artifactNameKey(file.name).replace(/ \(\d+\)(?=\.html?$)/, "") !== artifactNameKey(card.name)) {
+        throw new Error("download");
+      }
+      requireCard();
+      stage("save");
+      const saved = await saveObsidianNote({
+        ...destination, content, attachments: [], attachmentNames: [card.name], allowPartialAttachments: false,
+        downloadedAttachments: [{ name: card.name, sourcePath: file.sourcePath, downloadId: file.id,
+          startTime: file.startTime, endTime: file.endTime }],
+        diagramNote: { project, shareUrl, language: job.language }, fallbackUri: ""
+      }, {
+        runtimeGuard, showAlert: () => {},
+        validateContext: () => { requireCard(); return { ok: true }; }
+      });
+      const audit = saved?.attachmentAudit;
+      if (!saved?.ok || !saved.native || !saved.notePath || !/^[a-f0-9]{64}$/.test(saved.noteSha256) ||
+          audit?.complete !== true || audit.writtenCount !== 1 || audit.requestedCount !== 1 ||
+          audit.writtenRequestedNames?.[0] !== card.name || !/^[a-f0-9]{64}$/.test(audit.files?.[0]?.sha256)) {
+        throw new Error("save");
+      }
+      return { warning: !!saved.warnings?.length };
+    };
+    saveResult.check = check;
+    return saveResult;
   }
 
   function findResponseShareButton(currentAssistantNode) {
@@ -7499,7 +8113,7 @@
 
   function artifactRowDebugSummary(item) {
     const rowNode = item?.row || null;
-    const turn = rowNode?.closest?.("[data-testid^='conversation-turn-']") || null;
+    const turn = closestConversationTurn(rowNode) || null;
     const controls = Array.from(rowNode?.querySelectorAll?.("button, a[href], [role='button']") || []);
     return {
       name: item?.name || "",
@@ -9529,13 +10143,14 @@
     let timer = null;
     try {
       const response = await Promise.race([
-        Promise.resolve(sender({ type: NATIVE_PREFLIGHT_TYPE, phase }, { phase })),
+        Promise.resolve(sender({ type: NATIVE_PREFLIGHT_TYPE, phase, ...(options.diagram ? { diagram: options.diagram } : {}) }, { phase })),
         new Promise(resolve => {
           timer = setTimeout(() => resolve({ ok: false, error: `Native helper preflight timed out after ${timeoutMs}ms` }), timeoutMs);
         })
       ]);
       if (timer !== null) clearTimeout(timer);
-      if (response?.ok && response?.pong === true && response?.native === true) {
+      if (response?.ok && response?.pong === true && response?.native === true &&
+          (!options.diagram || response.diagramNote === 1)) {
         return { ok: true, pong: true, native: true, phase };
       }
       if (isExtensionRuntimeFailure(response)) return response;
@@ -9677,9 +10292,10 @@
     return names;
   }
 
-  async function beginHtmlDownloadWatch(expectedNames) {
+  async function beginHtmlDownloadWatch(expectedNames, diagramStrict = false) {
     return sendExtensionMessage({
       type: "begin-html-download-watch",
+      ...(diagramStrict ? { diagramStrict: true } : {}),
       expectedNames,
       startedAt: Date.now()
     }, { phase: "html-download-watch-start" });
@@ -9988,6 +10604,7 @@
   }
 
   function requestVisualizeShareConsent({ requestPermission = requestClipboardReadPermission, consentMode = "visualize" } = {}) {
+    const diagram = consentMode === "diagram" || consentMode === "diagram-project" || consentMode === "diagram-existing";
     const isProviderNeutralRichApp = consentMode === "rich-app-continuation" || consentMode === "previous-qa-rich-app";
     const isConversationShare = consentMode === "conversation";
     const isSupplementalShare = consentMode === "supplemental";
@@ -10063,7 +10680,7 @@
               </div>
             </section>
           </div>`;
-        shadow.querySelector("#gpt2obs-consent-title").textContent = t(
+        shadow.querySelector("#gpt2obs-consent-title").textContent = diagram ? t("diagramConsentTitle") : t(
           isSupplementalConversationShare
             ? "conversationShareConsentTitle"
             : isSupplementalShare
@@ -10074,7 +10691,9 @@
               ? "richAppConsentTitle"
               : "visualizeConsentTitle"
         );
-        shadow.querySelector("[data-gpt2obs-consent-body]").textContent = t(
+        shadow.querySelector("[data-gpt2obs-consent-body]").textContent = diagram
+          ? t(consentMode === "diagram" ? "diagramConsent" :
+            consentMode === "diagram-existing" ? "diagramExistingConsent" : "diagramProjectConsent") : t(
           isSupplementalConversationShare
             ? "chatGptConversationShareConsent"
             : isSupplementalShare
@@ -10331,7 +10950,7 @@
     const effectivePreviousQa = effectiveMode === "previous-qa" || effectiveMode === "previous-qa-rich-app"
       ? (previousQa || visualizeContext || null)
       : null;
-    const targetTurnId = String(preflight.targetTurnId || currentAssistantNode?.closest?.("[data-testid^='conversation-turn-']")?.getAttribute?.("data-turn-id") || "").trim();
+    const targetTurnId = String(preflight.targetTurnId || closestConversationTurn(currentAssistantNode)?.getAttribute?.("data-turn-id") || "").trim();
     if (effectiveShareKind === "conversation") {
       const conversationDraft = buildConversationShareMarkdownDraft({
         title: preflight.title,
@@ -10575,6 +11194,7 @@
       try {
         shareResult = await createShareLinkFn(currentAssistantNode, {
           ...shareOptions,
+          retryShare: createShareRetryBudget(btn, shareOptions.waitForShareRetry),
           runtimeGuard,
           root: shareOptions.root || document,
           shareKind: effectiveShareKind,
@@ -10854,7 +11474,7 @@
       const projectConversation = isProjectConversationUrl(sourceUrl);
       const projectRouteKey = projectConversation ? conversationRouteKey() : "";
       const projectAssistantNode = projectConversation ? currentAssistantNode : null;
-      const projectAssistantId = projectAssistantNode?.getAttribute?.("data-message-id") || "";
+      const projectAssistantId = messageIdForNode(projectAssistantNode);
       const saveFailureMessage = failure => formatI18nTemplate(
         t(projectConversation ? "localSaveFailedPrefix" : "chatGptShareFailedPrefix"), failure
       );
@@ -10864,7 +11484,7 @@
         }
         if (!projectAssistantNode || projectAssistantNode.isConnected !== true ||
             roleAttrForNode(projectAssistantNode) !== "assistant" ||
-            (projectAssistantNode.getAttribute?.("data-message-id") || "") !== projectAssistantId) {
+            messageIdForNode(projectAssistantNode) !== projectAssistantId) {
           return { ok: false, stage: "preflight", reason: "project selected assistant changed" };
         }
         return { ok: true };
@@ -11306,6 +11926,7 @@
         ? { ok: true, supplementalShare: null, shareState: {} }
         : await acquireSupplementalShareLink({
         ...supplementalOptions,
+        saveButton: actionButton,
         currentAssistantNode,
         proof: supplementalProof,
         runtimeGuard,
@@ -11487,6 +12108,7 @@
         if (existing.dataset.gpt2obsBusy !== "true") {
           existing.textContent = t("saveButton");
         }
+        diagramBranch?.attach(existing, m);
         return;
       }
       if (existing) existing.remove();
@@ -11497,6 +12119,7 @@
       btn.dataset.gpt2obsVersion = VERSION;
       btn.style.cssText = "margin-left:8px;padding:4px 8px;border:1px solid #888;border-radius:6px;background:#f6f6f6;cursor:pointer;font-size:12px;";
       btn.addEventListener('click', () => {
+        if (diagramBranch?.isBusy()) return;
         if (btn.dataset.gpt2obsBusy === "true") return;
         btn.dataset.gpt2obsBusy = "true";
         btn.disabled = true;
@@ -11514,6 +12137,7 @@
         });
       });
       toolbarHost.appendChild(btn);
+      diagramBranch?.attach(btn, m);
     });
   }
 
@@ -11521,16 +12145,12 @@
     const attach = (root=document) => {
       injectOwnButtons();
     };
-    const mo = new MutationObserver((muts) => {
-      muts.forEach(m => {
-        if (m.addedNodes && m.addedNodes.length) {
-          m.addedNodes.forEach(n => {
-            if (n.nodeType === 1) attach(n);
-          });
-        }
-      });
+    const mo = new MutationObserver(muts => {
+      if (muts.some(m => m.type === "attributes" ||
+          Array.from(m.addedNodes || []).some(n => n.nodeType === 1))) attach();
     });
-    mo.observe(document.documentElement, {childList:true, subtree:true});
+    mo.observe(document.documentElement, {childList:true, subtree:true, attributes:true,
+      attributeFilter:["data-chatgpt-search-unit-key", "data-content-search-unit-key", "data-chatgpt-search-message-ids", "data-conversation-role"]});
     attach();
   }
 
@@ -11538,6 +12158,9 @@
     globalThis.__GPT_OBSIDIAN_TEST_HOOKS__ = {
       VERSION,
       getMessageRole,
+      captureDiagramNote,
+      diagramSettingsSnapshot,
+      diagramCard,
       closestArtifactContainer,
       findPreviousMessageByRole,
       findPreviousQaPair,
@@ -11630,6 +12253,7 @@
       normalizeFileCitationChips,
       isDecorativeContentImage,
       htmlToMarkdown,
+      extractAssistantMessageHTML,
       removeEmptyMarkdownLinkTargets,
       elementVisibilityDetails,
       isVisibleEnabledControl,
@@ -11695,4 +12319,5 @@
   }
 
   watchAssistantMessages();
+  void diagramBranch?.resume();
 })();

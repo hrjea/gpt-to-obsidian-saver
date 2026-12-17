@@ -16,3 +16,11 @@ The downloads permission is used only for a bounded watch tied to the active Sav
 If the guard finds the narrow verified missing-only hydration window described in [public architecture](architecture.md), the consent callback makes zero permission requests and performs no scroll or recovery. Its one bounded recovery may run only after approved consent, and permission is not requested automatically afterward. Permission denial or skipped permission must not cause broad clipboard polling or weaker URL validation. The extension-owned manual field starts empty.
 
 Creating, updating, reusing, or copying a ChatGPT share link is a separate remote side effect performed through ChatGPT's visible UI after consent; it is not caused by a host permission or a new private API. See [Privacy](privacy.md), [public architecture](architecture.md), and [Native Messaging documentation](native-messaging.md).
+
+## Diagram Design branch
+
+Saving an already completed diagram uses the existing ChatGPT access, one bounded download and the same local Native helper. The explicit save-only action never requests clipboard permission or starts a branch.
+
+The action adds no manifest permission. Existing ChatGPT host access covers the selected answer, native branch and composer. The worker uses `tabs.get`, `tabs.create` and a top-frame `tabs.sendMessage` to the source. Short-lived session intents hold a correlation ID. The fixed public design guide is included in the prompt. The extension never contacts GitHub.
+
+After destination preflight and explicit approval, the ordinary path can request optional `clipboardRead` under the existing one-fresh-copy rule. Only the selected response can be shared. Projects skip this permission and all Share actions. The approved operation uses `downloads` for one matching HTML file and `nativeMessaging` for local path preflight and the paired write. No new host access is needed.

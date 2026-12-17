@@ -45,7 +45,7 @@ function loadHooks({ syncState = {} } = {}) {
         lastError: null,
         sendMessage: (message, callback) => callback?.(
           message?.type === "gpt2obs-runtime-ping"
-            ? { ok: true, pong: true, version: "1.5.54" }
+            ? { ok: true, pong: true, version: "1.5.72" }
             : { ok: true }
         )
       }
@@ -804,7 +804,7 @@ function makeHandleCopyFixture(hooks, {
 
 async function main() {
   const hooks = loadHooks();
-  assert.strictEqual(hooks.VERSION, "1.5.54");
+  assert.strictEqual(hooks.VERSION, "1.5.72");
   const assertOrdinaryResponseSupplementalSchema = (markdown, shareUrl, label) => {
     assert.strictEqual((markdown.match(/^# (?:ChatGPT Share|ChatGPT 공유)$/gm) || []).length, 1, `${label} must contain exactly one supplemental block`);
     assert.strictEqual((markdown.match(/^chatgpt_share_url:/gm) || []).length, 1, `${label} must contain exactly one response URL field`);
@@ -2552,7 +2552,7 @@ async function main() {
     assert.strictEqual(result.directUriClicks, boundary.expectedClicks, `${boundary.label}: revalidate project identity before direct fallback`);
   }
 
-  // REG-019: an accepted URI request is not a completed save. A later
+  // an accepted URI request is not a completed save. A later
   // fail-closed callback must retain the attempt's Share side-effect warning.
   for (const shareOutcome of [
     { label: "response created", shareKind: "response", source: "created", shareCreatedThisAttempt: true },
@@ -2573,7 +2573,7 @@ async function main() {
     ]) {
       await runDelayedOrdinaryUriFallbackCase({
         ...boundary,
-        label: `REG-019 ${shareOutcome.label} / ${boundary.label}`,
+        label: `${shareOutcome.label} / ${boundary.label}`,
         shareOutcome,
         verifyReporting: true
       });

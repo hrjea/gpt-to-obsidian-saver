@@ -147,3 +147,9 @@ Plain text filenames should remain plain text and must not create an attachment.
 5. Confirm the displayed version.
 6. Refresh ChatGPT tabs.
 7. If the extension ID changed, rerun the native-helper installer with the new ID.
+
+## Diagram Design stopped
+
+Update the extension and Native helper together, verify the extension ID and Vault settings, and refresh ChatGPT. Keep the original tab and branch open. If an ordinary conversation lacks a selected-response Share control, Diagram Design stops without sharing the whole chat.
+
+Check the Vault, branch, downloads and shared links before retrying. If the response already has a finished HTML file, look for **Save Diagram Design** beneath it in the ordinary branch. Confirm only if the pair is missing. This action reuses the existing link without sending again. Project branches skip sharing and do not offer this recovery path.

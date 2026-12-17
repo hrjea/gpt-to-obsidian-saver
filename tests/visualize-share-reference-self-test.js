@@ -45,7 +45,7 @@ function loadContentHooks() {
         lastError: null,
         sendMessage: (message, callback) => callback?.(
           message?.type === "gpt2obs-runtime-ping"
-            ? { ok: true, pong: true, version: "1.5.54" }
+            ? { ok: true, pong: true, version: "1.5.72" }
             : message?.type === "gpt2obs-native-preflight"
               ? { ok: true, pong: true, native: true }
               : { ok: true }
@@ -616,7 +616,7 @@ function makeTimerTracker() {
 
  (async () => {
 const hooks = loadContentHooks();
-assert.strictEqual(hooks.VERSION, "1.5.54");
+assert.strictEqual(hooks.VERSION, "1.5.72");
 hooks.setTestLanguage("ko");
 
 // Ordinary supplemental sharing freezes the selected Q/A pair before an
@@ -1757,7 +1757,7 @@ assert.strictEqual(typeof hooks.resolveProviderNeutralRichAppEvidence, "function
   );
 }
 
-// Live REG-011 title regression: the user message has exactly three children —
+// Live title regression: the user message has exactly three children —
 // authored text, one structural Visualize mention, then authored text which may
 // itself contain the word "Visualize". Only the verified structural marker may
 // be removed. Text equality or a generic pill/plugin attribute is insufficient.
@@ -14754,6 +14754,128 @@ assert.strictEqual(timeoutFlowResult.stage, "share-dialog");
 assert.strictEqual(timeoutFlowTrigger.clickCount, 1);
 assert.strictEqual(timeoutFlowNativeSaves, 0, "share-dialog timeout must not call Native save");
 assert.strictEqual(timeoutFlowUriOpens, 0, "share-dialog timeout must not invoke URI fallback");
+
+// drives the real ordinary consent, toolbar, waiter and URL pipeline.
+// No actual ChatGPT, clipboard or note API is used.
+async function exerciseShareRetries(scenario) {
+  const qa = ordinaryQaFixture();
+  const nodes = [qa.q1, qa.a1];
+  const events = { consents: 0, permissions: 0, waits: [], manuals: 0, reads: 0 };
+  const listeners = new Map();
+  qa.document.addEventListener = (name, fn) => listeners.set(name, fn);
+  qa.document.removeEventListener = (name, fn) => {
+    if (listeners.get(name) === fn) listeners.delete(name);
+  };
+  const url = "https://chatgpt.com/s/synthetic-retry";
+  const exposeLink = () => dialog.appendChild(makeNode({ tagName: "input", attrs: { value: url } }));
+  const failure = () => makeNode({ attrs: { role: "alert" }, text: scenario === "Korean failure"
+    ? "공유 링크 생성에 실패했습니다. 다시 시도해주세요." : "Failed to create link. Try again." });
+  const createFails = ["explicit failure", "Korean failure", "permanent failure", "mixed", "late success",
+    "ambiguous URLs", "invalid URL", "busy", "duplicate create", "user intervened"].includes(scenario);
+  const create = makeNode({ tagName: "button", text: "Create link", onClick: button => {
+    if (scenario === "explicit failure" && button.clickCount === 3) return exposeLink();
+    if (scenario === "Korean failure" && button.clickCount === 2) return exposeLink();
+    if (createFails) {
+      dialog.querySelector("[role='alert']")?.remove();
+      dialog.appendChild(failure());
+    }
+  }});
+  const copy = makeNode({ tagName: "button", text: "Copy link" });
+  const close = makeNode({ tagName: "button", text: "Close" });
+  const dialog = makeNode({ attrs: { role: "dialog" }, children: [close] });
+  if (scenario === "late copy") dialog.appendChild(copy);
+  else if (createFails || ["late URL", "stale alert"].includes(scenario)) {
+    dialog.appendChild(create);
+    if (scenario === "stale alert") dialog.appendChild(failure());
+  } else exposeLink();
+  const trigger = makeNode({ tagName: "button", attrs: { "aria-label": "Share" }, onClick: button => {
+    if (["never opens", "changed target", "changed control", "runtime stopped", "late dialog", "dismissed", "route drift"].includes(scenario)) return;
+    if (scenario === "third open" && button.clickCount < 3) return;
+    if (scenario === "mixed" && button.clickCount === 1) return;
+    qa.document.body.appendChild(dialog);
+    if (scenario === "ambiguous dialog") qa.document.body.appendChild(makeNode({
+      attrs: { role: "dialog" }, children: [makeNode({ tagName: "input", attrs: { value: url } })]
+    }));
+  }});
+  const toolbar = makeNode({ attrs: { role: "toolbar", "aria-label": "Response actions" } });
+  qa.a1Turn.appendChild(toolbar);
+  if (scenario !== "late button") toolbar.appendChild(trigger);
+  installDocument(hooks, qa.document);
+  const captured = hooks.captureSupplementalShareTargetProof(qa.a1, { nodes });
+  assert(captured.ok, captured.reason);
+  const initialRoute = hooks.__sandbox.location.href;
+  let healthy = true;
+  const result = await hooks.acquireSupplementalShareLink({
+    currentAssistantNode: qa.a1, proof: captured.proof, root: qa.document, nodes,
+    runtimeGuard: { check: async () => ({ ok: healthy }), checkSync: () => ({ ok: healthy }) },
+    requestShareConsentFn: async ({ requestPermission, consentMode }) => {
+      events.consents++;
+      assert.strictEqual(consentMode, "supplemental");
+      if (scenario === "cancel") return { approved: false };
+      return { approved: true, permissionGranted: await requestPermission() };
+    },
+    requestClipboardReadPermissionFn: async () => { events.permissions++; return true; },
+    shareOptions: {
+      timeoutMs: 8, pollMs: 1, copySuccessTimeoutMs: 8,
+      waitForShareRetry: async ms => {
+        events.waits.push(ms);
+        if (scenario === "late button" && events.waits.length === 2) toolbar.appendChild(trigger);
+        if (scenario === "late dialog") qa.document.body.appendChild(dialog);
+        if (scenario === "late URL" && events.waits.length === 2) exposeLink();
+        if (scenario === "late success") exposeLink();
+        if (scenario === "ambiguous URLs") {
+          exposeLink();
+          dialog.appendChild(makeNode({ tagName: "input", attrs: { value: url + "-other" } }));
+        }
+        if (scenario === "invalid URL") dialog.appendChild(makeNode({ tagName: "input", attrs: { value: url + "?invalid" } }));
+        if (scenario === "busy") create.setAttribute("aria-busy", "true");
+        if (scenario === "duplicate create") dialog.appendChild(makeNode({ tagName: "button", text: "Create link" }));
+        if (scenario === "user intervened") listeners.get("pointerdown")({ isTrusted: true });
+        if (scenario === "dismissed") listeners.get("keydown")({ isTrusted: true, key: "Escape" });
+        if (scenario === "route drift") hooks.__sandbox.location.href = "https://chatgpt.com/c/synthetic-other-route";
+        if (scenario === "late copy" && events.waits.length === 2) copy.innerText = copy.textContent = "Copied";
+        if (scenario === "changed target") qa.a1.setAttribute("data-message-author-role", "user");
+        if (scenario === "changed control") {
+          trigger.remove();
+          toolbar.appendChild(makeNode({ tagName: "button", attrs: { "aria-label": "Share" } }));
+        }
+        if (scenario === "runtime stopped") healthy = false;
+      },
+      readClipboardText: async () => { events.reads++; return url; },
+      requestManualShareUrl: async () => { events.manuals++; return ""; }
+    }
+  });
+  hooks.__sandbox.location.href = initialRoute;
+  assert.strictEqual(listeners.size, 0, "retry listeners leaked: " + scenario);
+  return { result, ...events, opens: trigger.clickCount, creates: create.clickCount, copies: copy.clickCount, url };
+}
+
+for (const [scenario, success, waits, opens, creates] of [
+  ["third open", true, 2, 3, 0], ["never opens", false, 2, 3, 0],
+  ["late button", true, 2, 1, 0], ["late dialog", true, 1, 1, 0],
+  ["explicit failure", true, 2, 1, 3], ["permanent failure", false, 2, 1, 3],
+  ["mixed", false, 2, 2, 2], ["late URL", true, 2, 1, 1],
+  ["late success", true, 1, 1, 1], ["stale alert", false, 2, 1, 1],
+  ["late copy", true, 2, 1, 0], ["ambiguous dialog", false, 0, 1, 0],
+  ["changed target", false, 1, 1, 0], ["changed control", false, 1, 1, 0],
+  ["runtime stopped", false, 1, 1, 0], ["cancel", false, 0, 0, 0],
+  ["route drift", false, 1, 1, 0], ["dismissed", false, 1, 1, 0],
+  ["user intervened", false, 1, 1, 1], ["busy", false, 1, 1, 1],
+  ["duplicate create", false, 1, 1, 1], ["ambiguous URLs", false, 1, 1, 1],
+  ["invalid URL", false, 1, 1, 1], ["Korean failure", true, 1, 1, 2]
+]) {
+  const run = await exerciseShareRetries(scenario);
+  assert.strictEqual(run.result.ok, success, `${scenario}: ${run.result.reason || "unexpected success"}`);
+  assert.deepStrictEqual([run.waits.length, run.opens, run.creates], [waits, opens, creates], scenario);
+  assert.deepStrictEqual(run.waits, [350, 900].slice(0, waits), scenario);
+  assert.strictEqual(run.consents, 1, scenario);
+  assert.strictEqual(run.permissions, scenario === "cancel" ? 0 : 1, scenario);
+  assert.strictEqual(run.manuals, scenario === "stale alert" ? 1 : 0, scenario);
+  assert.strictEqual(run.copies, scenario === "late copy" ? 1 : 0, scenario);
+  assert.strictEqual(run.reads, run.copies, scenario);
+  if (creates) assert(run.result.shareState.shareCreatedThisAttempt, scenario);
+  if (success) assert.strictEqual(run.result.shareState.validatedShareUrl, run.url, scenario);
+}
 
 const sandbox = hooks.__sandbox;
 const originalRuntimeSender = sandbox.chrome.runtime.sendMessage;

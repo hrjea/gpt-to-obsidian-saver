@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.5.72] - 2026-12-17
+
+Install both the extension and matching Native helper for Diagram Design. This release follows stable v1.5.54. The large linked-HTML batch changes from v1.5.63-rc.1 remain separate.
+
+### v1.5.72 — Finish a Diagram Design save after a long reply
+
+- Recheck the original question and answer by their unique message IDs and complete content when ChatGPT redraws a confirmed branch. Keep all checks before sending.
+- On a completed ordinary branch with a matching request, **Save Diagram Design** can download the existing HTML and write the original Q&A note with the same response link. It requires confirmation and never creates a branch, shares, reads the clipboard or sends a prompt.
+
+### v1.5.71 — Diagram Design connection and window handling
+
+- Keep the new tab in the original conversation's Chrome window when focus moves during sharing.
+- Allow a slower response while Chrome renders a Share preview. Report the affected step and distinguish timeout, version change, connection loss and tab creation failure. No automatic resubmission.
+
+### v1.5.70 — Linked Diagram Design notes
+
+- Wait for formulas and citations to match the source twice before entering the request. Preserve drafts and identify the failed stage without resending.
+- With consent, include the selected answer's Share link in one HTML diagram and an Obsidian note containing the original question and answer. No conversation-wide fallback. Project diagrams skip Share and clipboard access.
+- Require the paired Native helper and a configured Vault before starting. Download only the completed result's single HTML card and verify both writes. The ordinary Save action remains separate.
+
+### v1.5.69 — Diagram Design guide link in the current composer
+
+- Recognize the hidden icon ChatGPT inserts into the guide link so a valid request can reach Send.
+- Check both the visible guide address and its target. Stop on an altered link, a separate widget, an attachment or changes during authorization.
+
+### v1.5.68 — Diagram Design branch repair
+
+- Remove the Branch & visualize button and automatic Visualize mention selection. Keep Save to Obsidian and Diagram Design. Existing visualization answers remain eligible for saving.
+- Connect Diagram Design to the new local ChatGPT branch address. Recognize the Korean source label and the current Markdown composer with its own Send button.
+- Stop on a changed source marker, duplicate editors, an existing draft or a mismatched request. Never retry an uncertain submission.
+
+### v1.5.67 — Find the selected response and retry Share link acquisition
+
+- Find the selected answer's Share button beside a deeply nested ChatGPT transcript. Check ownership and exclude prompt, page and neighboring controls.
+- Retry transient Share link failures up to twice per Save and show progress. A late result can complete the original request. Retry Create only when ChatGPT explicitly reports a verified response-link failure. Keep consent, clipboard access and note dispatch outside the retry loop.
+
 ## [1.5.54] - 2026-09-08
 
 - Wait for HTML artifact Preview restoration after temporary Code extraction before checking the selected answer. This fixes false `selected assistant changed` preflight failures.

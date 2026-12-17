@@ -2,14 +2,16 @@
 
 This project is distributed through GitHub Releases and installed with Chrome's Load unpacked function.
 
+For Diagram Design, update both the extension and the v1.5.72 Native helper, configure the Vault path, and reload existing ChatGPT tabs. A previous helper may continue to handle ordinary saves while refusing a diagram.
+
 ## Install the Extension
 
-1. Download `gpt-to-obsidian-saver-v1.5.54-unpacked-extension.zip` from the GitHub Release.
+1. Download `gpt-to-obsidian-saver-v1.5.72-unpacked-extension.zip` from the GitHub Release.
 2. Download `SHA256SUMS.txt`.
 3. Verify the checksum:
 
 ```sh
-shasum -a 256 gpt-to-obsidian-saver-v1.5.54-unpacked-extension.zip
+shasum -a 256 gpt-to-obsidian-saver-v1.5.72-unpacked-extension.zip
 ```
 
 Compare the result with `SHA256SUMS.txt`.
@@ -19,7 +21,7 @@ Compare the result with `SHA256SUMS.txt`.
 6. Enable Developer mode.
 7. Select Load unpacked.
 8. Select the unzipped folder containing `manifest.json`.
-9. Confirm the displayed version is `1.5.54`.
+9. Confirm the displayed version is `1.5.72`.
 
 Chrome may warn about developer-mode extensions because this is an unpacked GitHub installation.
 
